@@ -2,6 +2,7 @@
 #include "arena_internal.h"
 #include "work_queue.h"
 #include "forge/event.h"
+#include "handle_internal.h"
 #include "forge/platform.h"
 #include "forge/thread.h"
 #include <stdlib.h>
@@ -67,6 +68,7 @@ struct fr_process {
     fr_process_t **children;
     size_t child_count;
     int worker_id;
+    int64_t handle; /* Zero until registration completes. */
     fr_mutex_t *lock;
     fr_cond_t *msg_cond;
     struct fr_process *next;
@@ -450,6 +452,10 @@ void fr_scheduler_destroy(fr_scheduler_t *sched) {
             fr_native_queue_destroy_with_cleanup(&sched->native_queues[i], discard_native);
         }
     }
+    /* Workers are joined, so nothing runs a queued coroutine. Drop every
+     * attachment reference first; each destroy then waits only for senders. */
+    for (fr_process_t *p = sched->processes; p; p = p->next)
+        fr_handle_release(p->handle);
     fr_process_t *p = sched->processes;
     while (p) {
         fr_process_t *next = p->next;
@@ -669,6 +675,13 @@ void fr_scheduler_add_process(fr_scheduler_t *sched, fr_process_t *proc) {
         fr_mutex_unlock(sched->lock);
         return;
     }
+    /* Coroutines are queued only on attached processes, so this one
+     * reference keeps the process alive while any of them is queued. */
+    if (!fr_handle_acquire(proc->handle, FR_HANDLE_PROCESS)) {
+        fr_mutex_unlock(proc->lock);
+        fr_mutex_unlock(sched->lock);
+        return;
+    }
     proc->sched = sched;
     if (proc->mailbox_count) schedule_handler_locked(sched, proc);
     fr_mutex_unlock(proc->lock);
@@ -712,6 +725,8 @@ void fr_scheduler_run(fr_scheduler_t *sched) {
     fr_scheduler_stop(sched);
 }
 
+static void process_free(void *ptr);
+
 fr_process_t *fr_process_create(const char *name) {
     /* Reserve every slot up front. Only the occupied ring interval is initialized. */
     fr_process_t *p = malloc(sizeof(*p) + MAILBOX_CAP * sizeof(*p->messages));
@@ -722,7 +737,12 @@ fr_process_t *fr_process_create(const char *name) {
     p->lock = fr_mutex_create();
     p->msg_cond = fr_cond_create();
     if (!p->name || !p->lock || !p->msg_cond) {
-        fr_process_destroy(p);
+        process_free(p);
+        return NULL;
+    }
+    p->handle = fr_handle_new(FR_HANDLE_PROCESS, p, process_free);
+    if (!p->handle) {
+        process_free(p);
         return NULL;
     }
     return p;
@@ -730,6 +750,26 @@ fr_process_t *fr_process_create(const char *name) {
 
 void fr_process_destroy(fr_process_t *proc) {
     if (!proc) return;
+    if (!proc->handle) { process_free(proc); return; }
+    /* A destroy from a thread pinning this process frees on its unpin. */
+    if (fr_handle_retire_wait(proc->handle) == FR_HANDLE_SELF_PIN)
+        fr_handle_retire_deferred(proc->handle);
+}
+
+int64_t fr_process_handle(fr_process_t *proc) {
+    return proc ? proc->handle : 0;
+}
+
+fr_process_t *fr_process_pin(int64_t handle) {
+    return fr_handle_pin(handle, FR_HANDLE_PROCESS);
+}
+
+void fr_process_unpin(int64_t handle) {
+    fr_handle_unpin(handle);
+}
+
+static void process_free(void *ptr) {
+    fr_process_t *proc = ptr;
     fr_coro_t *c = proc->coros;
     while (c) {
         fr_coro_t *next = c->next;
@@ -867,6 +907,15 @@ int fr_send(fr_process_t *dst, int tag, int64_t value, void *payload, size_t pay
         fr_mutex_unlock(sched->lock);
     }
     return 1;
+}
+
+int fr_send_handle(int64_t dst, int tag, int64_t value, void *payload, size_t payload_size) {
+    /* The pin spans the scheduler section, which still touches dst. */
+    fr_process_t *proc = fr_process_pin(dst);
+    if (!proc) { free(payload); return 0; }
+    int accepted = fr_send(proc, tag, value, payload, payload_size);
+    fr_process_unpin(dst);
+    return accepted;
 }
 
 int fr_try_recv(fr_process_t *self, fr_msg_t *out) {

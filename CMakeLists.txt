@@ -54,7 +54,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ForgeRuntimeConfig.cmake"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ForgeRuntime)
 include(CTest)
 if(BUILD_TESTING)
-    set(runtime_tests arena handle work_queue mailbox actor_handler coroutine_state)
+    set(runtime_tests arena handle work_queue mailbox process_handle actor_handler coroutine_state)
     if(WIN32)
         list(APPEND runtime_tests platform_temp windows_event windows_arena)
     endif()

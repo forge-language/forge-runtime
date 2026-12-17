@@ -217,6 +217,8 @@ static void *fallback_failures(void *unused) {
     return NULL;
 }
 int main(void) {
+    /* The process token table grows once and lives for the program. */
+    fr_process_destroy(fr_process_create("warm-handle-table"));
     observer=1;sentinel=fr_arena_create(128);CHECK(sentinel);
     for(enum factory f=MUTEX;f<=SCHEDULER;f++)sweep(f);
     child_growth();known_inventory();foreign_owner();reset();fr_arena_set_coro_provider(NULL);fr_arena_destroy(sentinel);

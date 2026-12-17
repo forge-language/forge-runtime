@@ -1,4 +1,4 @@
-#include "forge/handle.h"
+#include "handle_internal.h"
 #include "forge/thread.h"
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -122,6 +122,25 @@ void fr_handle_unpin(int64_t h) {
     else p->token = 0;
     lock();
     if (--s->pins == 0 && s->state == RETIRING) finalize(s, h);
+    unlock();
+}
+
+void *fr_handle_acquire(int64_t h, uint16_t kind) {
+    lock();
+    slot_t *s = lookup(h);
+    void *ptr = NULL;
+    if (s && s->state == LIVE && s->kind == kind && s->pins != UINT32_MAX) {
+        s->pins++;
+        ptr = s->ptr;
+    }
+    unlock();
+    return ptr;
+}
+
+void fr_handle_release(int64_t h) {
+    lock();
+    slot_t *s = lookup(h);
+    if (s && --s->pins == 0 && s->state == RETIRING) finalize(s, h);
     unlock();
 }
 

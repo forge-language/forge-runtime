@@ -77,7 +77,14 @@ size_t fr_sched_pool_queued(fr_scheduler_t *sched);
 /* NULL on incomplete construction; a successful process owns its name, mutex
  * and condition variable. Callers must check before attaching or spawning. */
 fr_process_t *fr_process_create(const char *name);
+/* Retires the process token, waits for every pin, then frees the process.
+ * An attached process belongs to its scheduler: only teardown destroys it. */
 void fr_process_destroy(fr_process_t *proc);
+/* Opaque generation-checked token (never a pointer). A pinned process stays
+ * alive until the same thread unpins it; pin returns NULL once destroyed. */
+int64_t fr_process_handle(fr_process_t *proc);
+fr_process_t *fr_process_pin(int64_t handle);
+void fr_process_unpin(int64_t handle);
 fr_scheduler_t *fr_process_scheduler(fr_process_t *proc);
 const char *fr_process_name(fr_process_t *proc);
 /* Legacy coroutine-handler metadata. Message dispatch uses the API below. */
@@ -123,7 +130,11 @@ fr_arena_t *fr_coro_get_arena(fr_coro_t *coro);
  * A heap payload is consumed in either case: the receiver owns an accepted
  * payload; a rejected payload is freed here. The caller must not reuse the
  * payload after sending, including when delivery fails. */
+/* The caller guarantees dst is not destroyed concurrently. */
 int fr_send(fr_process_t *dst, int tag, int64_t value, void *payload, size_t payload_size);
+/* Safe against concurrent destroy: a stale or zero token returns 0. Both
+ * forms consume the payload whatever the outcome. */
+int fr_send_handle(int64_t dst, int tag, int64_t value, void *payload, size_t payload_size);
 int fr_try_recv(fr_process_t *self, fr_msg_t *out);
 int fr_recv(fr_process_t *self, fr_msg_t *out);
 void fr_msg_free_payload(fr_msg_t *msg);
