@@ -50,6 +50,9 @@ fr_scheduler_t *fr_scheduler_create(int worker_count);
  * already-published indexed waiters are released when those jobs are discarded.
  * Direct-submit arguments remain caller-owned if their callback never ran. */
 void fr_scheduler_destroy(fr_scheduler_t *sched);
+/* The first attachment transfers process ownership to the scheduler, which
+ * destroys it with its coroutines and queued messages. Later attachments are
+ * ignored. An unattached process remains owned by its creator. */
 void fr_scheduler_add_process(fr_scheduler_t *sched, fr_process_t *proc);
 void fr_scheduler_start(fr_scheduler_t *sched);
 void fr_scheduler_stop(fr_scheduler_t *sched);
@@ -77,7 +80,18 @@ fr_process_t *fr_process_create(const char *name);
 void fr_process_destroy(fr_process_t *proc);
 fr_scheduler_t *fr_process_scheduler(fr_process_t *proc);
 const char *fr_process_name(fr_process_t *proc);
+/* Legacy coroutine-handler metadata. Message dispatch uses the API below. */
 void fr_process_set_receive_handler(fr_process_t *proc, fr_coro_fn handler, size_t state_size);
+
+#define FR_HAS_MESSAGE_HANDLERS 1
+typedef void (*fr_message_handler_fn)(fr_process_t *proc, const fr_msg_t *message);
+/* Configure before scheduler attachment. NULL clears the handler. An attached
+ * process dispatches queued messages serially in FIFO order, including messages
+ * accepted before attachment. Explicit receives compete for the same messages.
+ * The callback borrows the message and payload until it returns. Arena scratch
+ * also expires on return. The runtime frees the transferred payload exactly once.
+ * Callbacks may spawn and send, including to themselves. */
+void fr_process_set_message_handler(fr_process_t *proc, fr_message_handler_fn handler);
 
 /* A non-NULL return consumes heap-allocated init_state: positive-sized state
  * is retained until process destruction, and zero-sized input is freed

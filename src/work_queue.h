@@ -35,7 +35,7 @@ fr_coro_t *fr_run_queue_steal(fr_run_queue_t *victim, fr_run_queue_t *thief);
  * access to this queue (including count/cache reads) with one external mutex,
  * or have exclusive quiescent ownership. These do not acquire q->lock; do not
  * mix them with standalone operations that lack that external serialization.
- * Init/destroy still own a valid queue mutex and retain their existing contract. */
+ * An exclusively owner-serialized queue may start zero-initialized. */
 int fr_run_queue_try_push_owned(fr_run_queue_t *q, fr_coro_t *coro);
 fr_coro_t *fr_run_queue_pop_owned(fr_run_queue_t *q);
 fr_coro_t *fr_run_queue_steal_owned(fr_run_queue_t *victim);

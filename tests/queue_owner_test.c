@@ -9,19 +9,18 @@
 #define CHECK(x) do {if(!(x)){fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#x);exit(1);}} while(0)
 /* Registration happens before workers/producers start, and is immutable until
  * they join. Only real mutex events determine whether a caller owns the guard. */
-static fr_mutex_t *owner, *private_locks[64];
-static int private_count;
+static fr_mutex_t *owner;
 static _Thread_local int constructing;
 static _Thread_local fr_mutex_t *held[16];
 static _Thread_local int held_count;
-static atomic_int owned_calls[6], inner_locks, malloc_failures;
+static atomic_int owned_calls[6], malloc_failures;
 static _Thread_local int fail_malloc;
 fr_mutex_t *__real_fr_mutex_create(void);
 fr_mutex_t *__wrap_fr_mutex_create(void) {
     fr_mutex_t *m=__real_fr_mutex_create();
     if(constructing&&m){
-        if(!owner)owner=m;
-        else {CHECK(private_count<64);private_locks[private_count++]=m;}
+        CHECK(!owner);
+        owner=m;
     }
     return m;
 }
@@ -33,9 +32,9 @@ static void release(fr_mutex_t *m){
 }
 void __real_fr_mutex_lock(fr_mutex_t *);
 void __wrap_fr_mutex_lock(fr_mutex_t *m) {
-    __real_fr_mutex_lock(m);if(!m)return;
+    CHECK(m);
+    __real_fr_mutex_lock(m);
     acquire(m);
-    for(int i=0;i<private_count;i++)if(private_locks[i]==m)atomic_fetch_add(&inner_locks,1);
 }
 void __real_fr_mutex_unlock(fr_mutex_t *);
 void __wrap_fr_mutex_unlock(fr_mutex_t *m){if(m)release(m);__real_fr_mutex_unlock(m);}
@@ -49,9 +48,7 @@ void *__wrap_malloc(size_t n) {
     return __real_malloc(n);
 }
 static void guard(fr_mutex_t *queue_lock,int operation) {
-    int registered=0;
-    for(int i=0;i<private_count;i++)if(private_locks[i]==queue_lock)registered=1;
-    CHECK(registered&&is_held(owner)&&!is_held(queue_lock));
+    CHECK(!queue_lock&&is_held(owner));
     atomic_fetch_add(&owned_calls[operation],1);
 }
 int __real_fr_run_queue_try_push_owned(fr_run_queue_t *,fr_coro_t *);
@@ -111,9 +108,9 @@ static void *publish(void *arg) {
     return NULL;
 }
 static fr_scheduler_t *create(int workers) {
-    owner=NULL;private_count=0;constructing=1;
+    owner=NULL;constructing=1;
     fr_scheduler_t *s=fr_scheduler_create(workers);constructing=0;
-    CHECK(s&&owner&&private_count==2*workers);return s;
+    CHECK(s&&owner);return s;
 }
 static void exercise(int workers) {
     item_t *items=calloc(4010,sizeof(*items));CHECK(items);
@@ -145,14 +142,13 @@ static void exercise(int workers) {
     CHECK(atomic_load(&completed)==4001+workers&&atomic_load(&callback_unlocked)==4001+workers);
     for(int i=0;i<4000;i++)CHECK(atomic_load(&items[i].seen)==1);
     CHECK(!atomic_load(&items[4000].seen)&&!atomic_load(&items[4001].seen));
-    CHECK(fr_sched_pool_queued(scheduler)==0&&atomic_load(&inner_locks)==0);
+    CHECK(fr_sched_pool_queued(scheduler)==0);
     fr_scheduler_destroy(scheduler);CHECK(held_count==0);free(items);
 }
 int main(void) {
     exercise(1);exercise(4);
     for(int i=0;i<6;i++)CHECK(atomic_load(&owned_calls[i])>0);
-    CHECK(atomic_load(&inner_locks)==0);
     CHECK(atomic_load(&malloc_failures)==4);
     printf("owned queue calls:");for(int i=0;i<6;i++)printf(" %d",atomic_load(&owned_calls[i]));
-    printf("; private mutex locks: %d\n",atomic_load(&inner_locks));return 0;
+    printf("; private queue mutexes: 0\n");return 0;
 }

@@ -186,13 +186,42 @@ static void known_inventory(void) {
 }
 static void foreign_owner(void) {
     reset();fr_scheduler_t *other=fr_scheduler_create(1);CHECK(other);fr_scheduler_start(other);
-    fail_mutex=3;capturing=1;fr_scheduler_t *bad=fr_scheduler_create(3);capturing=0;
+    fail_cond=2;capturing=1;fr_scheduler_t *bad=fr_scheduler_create(3);capturing=0;
     CHECK(!bad&&injected==1&&!live&&!fd_live&&fr_scheduler_global()==other&&fr_sched_pool_available());
     int done=0;CHECK(fr_sched_pool_submit(other,count_job,&done)==0);fr_scheduler_run(other);CHECK(done==1);fr_scheduler_destroy(other);
+}
+static void *fallback_failures(void *unused) {
+    (void)unused;
+    observer = capturing = 1;
+    fr_arena_tls_reset();
+    CHECK(allocation_calls == 0);
+    for (int call = 1; call <= 2; ++call) {
+        fail_allocation = allocation_calls + call;
+        CHECK(!fr_arena_tls() && live == 0);
+    }
+    fail_allocation = 0;
+    fr_arena_t *arena = fr_arena_tls();
+    char *marker = fr_arena_strdup(arena, "first");
+    CHECK(marker && live == 2);
+    fail_allocation = allocation_calls + 1;
+    CHECK(!fr_arena_alloc(arena, 256 * 1024, 64));
+    CHECK(!strcmp(marker, "first") && injected == 3);
+    fr_arena_tls_reset();
+    CHECK(fr_arena_strdup(arena, "again") == marker);
+    CHECK(fr_arena_alloc(arena, 256 * 1024, 64));
+    fail_allocation = allocation_calls + 1;
+    CHECK(!fr_arena_alloc(arena, 8 * 1024 * 1024, 64));
+    CHECK(!strcmp(marker, "again") && injected == 4);
+    CHECK(fr_arena_alloc(arena, 8 * 1024 * 1024, 64));
+    capturing = 0;
+    return NULL;
 }
 int main(void) {
     observer=1;sentinel=fr_arena_create(128);CHECK(sentinel);
     for(enum factory f=MUTEX;f<=SCHEDULER;f++)sweep(f);
     child_growth();known_inventory();foreign_owner();reset();fr_arena_set_coro_provider(NULL);fr_arena_destroy(sentinel);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, fallback_failures, NULL) == 0);
+    CHECK(pthread_join(thread, NULL) == 0 && live == 0);
     return 0;
 }

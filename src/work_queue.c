@@ -26,14 +26,10 @@ void fr_run_queue_push(fr_run_queue_t *q, fr_coro_t *coro) {
     (void)fr_run_queue_try_push(q, coro);
 }
 
-static fr_coro_t *take_run(fr_run_queue_t *q, int steal) {
-    return fr_queue_core_take_run(q, steal, 1);
-}
-
-fr_coro_t *fr_run_queue_pop(fr_run_queue_t *q) { return take_run(q, 0); }
+fr_coro_t *fr_run_queue_pop(fr_run_queue_t *q) { return fr_queue_core_take_run(q, 0, 1); }
 fr_coro_t *fr_run_queue_steal(fr_run_queue_t *victim, fr_run_queue_t *thief) {
     (void)thief;
-    return take_run(victim, 1);
+    return fr_queue_core_take_run(victim, 1, 1);
 }
 
 void fr_native_queue_init(fr_native_queue_t *q) {
@@ -80,13 +76,9 @@ size_t fr_native_queue_count(fr_native_queue_t *q) {
     return count;
 }
 
-static fr_native_fn take_native(fr_native_queue_t *q, void **arg_out, int steal) {
-    return fr_queue_core_take_native(q, arg_out, steal, 1);
-}
-
 fr_native_fn fr_native_queue_pop(fr_native_queue_t *q, void **arg_out) {
-    return take_native(q, arg_out, 0);
+    return fr_queue_core_take_native(q, arg_out, 0, 1);
 }
 fr_native_fn fr_native_queue_steal(fr_native_queue_t *q, void **arg_out) {
-    return take_native(q, arg_out, 1);
+    return fr_queue_core_take_native(q, arg_out, 1, 1);
 }

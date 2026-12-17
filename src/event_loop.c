@@ -3,6 +3,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(FORGE_OS_WINDOWS)
+#include "event_loop_windows.inc"
+#else
+
 #if defined(FORGE_OS_LINUX)
 #include <errno.h>
 #include <sys/epoll.h>
@@ -12,10 +16,8 @@
 #include <unistd.h>
 #else
 #include <errno.h>
-#if !defined(FORGE_OS_WINDOWS)
 #include <sys/select.h>
 #include <unistd.h>
-#endif
 #endif
 
 #define FR_EVENT_ONESHOT 0x80000000u
@@ -183,7 +185,6 @@ int fr_event_loop_poll(fr_event_loop_t *loop, int timeout_ms) {
     }
     return n;
 #else
-#if defined(FORGE_OS_WINDOWS)
     fd_set rfds, wfds;
     FD_ZERO(&rfds);
     FD_ZERO(&wfds);
@@ -217,40 +218,7 @@ int fr_event_loop_poll(fr_event_loop_t *loop, int timeout_ms) {
         fired++;
     }
     return fired;
-#else
-    fd_set rfds, wfds;
-    FD_ZERO(&rfds);
-    FD_ZERO(&wfds);
-    int maxfd = 0;
-    for (int i = 0; i < loop->entry_count; i++) {
-        if (!loop->entries[i].active) continue;
-        int fd = loop->entries[i].fd;
-        if (fd > maxfd) maxfd = fd;
-        if (loop->entries[i].events & FR_EVENT_READ) FD_SET(fd, &rfds);
-        if (loop->entries[i].events & FR_EVENT_WRITE) FD_SET(fd, &wfds);
-    }
-    struct timeval tv;
-    struct timeval *tvp = NULL;
-    if (timeout_ms >= 0) {
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        tvp = &tv;
-    }
-    int n = select(maxfd + 1, &rfds, &wfds, NULL, tvp);
-    if (n < 0) return -1;
-    int fired = 0;
-    for (int i = 0; i < loop->entry_count; i++) {
-        if (!loop->entries[i].active) continue;
-        int fd = loop->entries[i].fd;
-        uint32_t ev = 0;
-        if (FD_ISSET(fd, &rfds)) ev |= FR_EVENT_READ;
-        if (FD_ISSET(fd, &wfds)) ev |= FR_EVENT_WRITE;
-        if (!ev) continue;
-        if (loop->cb) loop->cb(loop, fd, ev, loop->entries[i].userdata);
-        if (loop->entries[i].events & FR_EVENT_ONESHOT) loop->entries[i].active = 0;
-        fired++;
-    }
-    return fired;
-#endif
 #endif
 }
+
+#endif

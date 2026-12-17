@@ -52,6 +52,7 @@ static void test_run_operations(void) {
 
     CHECK(fr_run_queue_pop(&q) == NULL);
     CHECK(fr_run_queue_steal(&q, &thief) == NULL);
+    CHECK(!fr_run_queue_try_push(&q, NULL));
     fr_run_queue_push(&q, (fr_coro_t *)&items[0]);
     CHECK(q.count == 1);
     CHECK(fr_run_queue_steal(&q, &thief) == (fr_coro_t *)&items[0]);
@@ -327,6 +328,7 @@ static void test_owned_operations(void) {
         CHECK(fr_run_queue_try_push_owned(&run, (fr_coro_t *)&items[i]));
         CHECK(fr_native_queue_try_push_owned(&native, native_task, &items[i]));
     }
+    CHECK(!fr_run_queue_try_push_owned(&run, NULL));
     /* Alternating ends forces both unlink cases through cache saturation. */
     for (size_t i = 0; i < 1000; i++) {
         size_t expected = i & 1 ? 999 - i / 2 : i / 2;

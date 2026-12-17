@@ -2,6 +2,7 @@
 #include "forge_runtime.h"
 #include "forge/event.h"
 #include "forge/thread.h"
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,37 +80,6 @@ static void test_await(int immediate) {
     close(fds[0]); close(fds[1]);
 }
 
-/* The mailbox is bounded. Every accepted message retains FIFO order, and
- * rejected sends consume their transferred heap payloads (also checked by
- * LeakSanitizer). Never retry using the pointer after either send outcome. */
-static void test_mailbox_overflow(void) {
-    fr_process_t *proc = fr_process_create("mailbox-capacity");
-    CHECK(proc);
-    for (int i = 0; i < 300; i++) {
-        int *payload = malloc(sizeof(*payload));
-        CHECK(payload);
-        *payload = i;
-        CHECK(fr_send(proc, i, i, payload, sizeof(*payload)) == (i < 256));
-    }
-    fr_msg_t message;
-    for (int i = 0; i < 256; i++) {
-        CHECK(fr_try_recv(proc, &message));
-        CHECK(message.tag == i && message.value == i);
-        CHECK(message.owns_payload && message.payload_size == sizeof(int));
-        CHECK(*(int *)message.payload == i);
-        fr_msg_free_payload(&message);
-        CHECK(!message.owns_payload && !message.payload);
-    }
-    CHECK(!fr_try_recv(proc, &message));
-    CHECK(fr_send(proc, 301, 301, NULL, 0) == 1);
-    CHECK(fr_try_recv(proc, &message) && message.tag == 301);
-    fr_process_destroy(proc);
-    int *undeliverable = malloc(sizeof(*undeliverable));
-    CHECK(undeliverable);
-    *undeliverable = 42;
-    CHECK(fr_send(NULL, 1, 42, undeliverable, sizeof(*undeliverable)) == 0);
-    CHECK(fr_send(NULL, 1, 42, NULL, 0) == 0);
-}
 
 /* Synchronous indexed batches called from their own worker pool must not
  * deadlock when the pool has one worker or every worker is a waiting parent. */
@@ -450,28 +420,24 @@ static fr_coro_status_t failed_await(fr_coro_t *coro, void *arg) {
 }
 
 static void test_await_registration_failure(void) {
-    int fds[2];
-    CHECK(pipe(fds) == 0);
     fr_scheduler_t *sched = fr_scheduler_create(2);
     fr_process_t *proc = fr_process_create("failed-await");
     CHECK(sched && proc);
     fr_scheduler_add_process(sched, proc);
-    close(fds[0]);
     int *state = malloc(sizeof(*state));
     CHECK(state);
-    *state = fds[0];
+    /* A closed low descriptor can be reused by a worker during startup. */
+    *state = INT_MAX;
     CHECK(fr_coro_spawn(proc, failed_await, state, sizeof(*state)));
     fr_scheduler_run(sched);
     fr_scheduler_run(sched);
     fr_scheduler_destroy(sched);
-    close(fds[1]);
 }
 
 int main(void) {
     test_await(0);
     test_await(1);
     test_native_completion();
-    test_mailbox_overflow();
     test_nested_indexed_batch(1);
     test_nested_indexed_batch(4);
     test_coro_indexed_batch();

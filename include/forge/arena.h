@@ -18,6 +18,9 @@ void *fr_arena_alloc(fr_arena_t *a, size_t size, size_t align);
 char *fr_arena_strdup(fr_arena_t *a, const char *s);
 void fr_arena_reset(fr_arena_t *a);
 
+/* Receive handlers use scratch owned by the worker until the callback returns.
+ * Outside a handler, a registered provider takes precedence over fallback storage.
+ * The fallback lives until thread exit, or on Windows until its fiber is deleted. */
 fr_arena_t *fr_arena_tls(void);
 void fr_arena_tls_reset(void);
 

@@ -17,6 +17,19 @@ The runtime owns arenas, ownership, scheduler, work queues, event loops and plat
 primitives. It has no dependency on the standard library. `src/work_queue.h` is
 an internal header and is deliberately excluded from the public SDK.
 
+The native fallback arena starts with a 64 KiB block per thread, or per fiber
+on Windows. Its first overflow reserves a 4 MiB block, or an 8 MiB block for
+a request larger than 4 MiB. Larger requests can grow the block to fit. Later
+blocks use geometric growth. Reset retains the blocks and clears those used
+since the last reset. Coroutine and callback scratch start at 4 KiB.
+
+Windows socket waits use `WSAPoll`. The registration table grows on demand
+and reuses removed slots. Polling takes a snapshot so workers can register,
+delete and rearm sockets during a wait. One-shot delivery retires the matching
+registration before invoking its callback. Pending waits refresh their snapshot
+within 50 ms to observe newly registered sockets. The public event API uses
+nonnegative `int` descriptors. The scheduler rejects wider socket values.
+
 On Linux, an automatic scheduler (`worker_count == 0`) sizes its pool from the
 creating thread's current CPU affinity. Workers inherit the starting thread's
 mask, including sparse CPU IDs; the runtime imposes no implicit per-worker pin.
@@ -74,6 +87,24 @@ If coroutine queue publication fails and retires the last active task, completio
 waiters are signaled under the same mutex even if no worker received the task.
 Mailbox acceptance still denotes transfer to the mailbox, not successful callback
 execution; pending mailbox payloads retain their existing owner and cleanup rules.
+
+With `FR_HAS_MESSAGE_HANDLERS`, configure an actor's `fr_message_handler_fn`
+with `fr_process_set_message_handler` before attaching it. The scheduler
+dispatches one FIFO message at a time per actor, including messages queued
+before attachment. An actor with more messages rejoins the tail of the ready
+list. A worker alternates handler and ordinary runnable work when both are
+available. Explicit receives can claim from the same FIFO. A callback can send
+or spawn while it runs. Copy message data that must outlive the callback, as
+the runtime releases the payload and resets callback scratch on return.
+
+Registration and ready-list publication allocate no queue nodes. Handler arena
+storage is lazy and reused per worker until the worker exits. Empty registered
+actors let `fr_scheduler_run` finish. Queued and executing callbacks keep the
+drain alive, including work they publish. Synchronize external producers before
+requiring a final drain. Stop finishes running callbacks and preserves queued
+messages for a subsequent run. If all worker starts fail, the pool retains
+the backlog and returns so its owner can retry. Terminal destruction releases
+undelivered payloads without dispatching user code.
 
 External start/stop calls serialize on the scheduler lock. A start waits for an
 ongoing stop, and stop clears the old global registration before allowing a new

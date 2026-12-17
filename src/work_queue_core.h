@@ -10,6 +10,7 @@
 #define FR_QUEUE_NODE_CACHE_LIMIT 256
 
 static inline int fr_queue_core_push_run(fr_run_queue_t *q, fr_coro_t *coro, int locked) {
+    if (!coro) return 0;
     if (locked) fr_mutex_lock(q->lock);
     fr_run_node_t *node = q->free_nodes;
     if (node) { q->free_nodes = node->next; q->free_count--; }
@@ -30,10 +31,12 @@ static inline fr_coro_t *fr_queue_core_take_run(fr_run_queue_t *q, int steal, in
     if (locked) fr_mutex_lock(q->lock);
     fr_run_node_t *node = steal ? q->tail : q->head;
     if (!node) { if (locked) fr_mutex_unlock(q->lock); return NULL; }
-    if (node->prev) node->prev->next = node->next;
-    else q->head = node->next;
-    if (node->next) node->next->prev = node->prev;
-    else q->tail = node->prev;
+    fr_run_node_t *prev = steal ? node->prev : NULL;
+    fr_run_node_t *next = steal ? NULL : node->next;
+    if (prev) prev->next = next;
+    else q->head = next;
+    if (next) next->prev = prev;
+    else q->tail = prev;
     q->count--;
     fr_coro_t *coro = node->coro;
     if (q->free_count < FR_QUEUE_NODE_CACHE_LIMIT) {
@@ -70,10 +73,12 @@ static inline fr_native_fn fr_queue_core_take_native(fr_native_queue_t *q, void 
     if (locked) fr_mutex_lock(q->lock);
     fr_native_node_t *node = steal ? q->tail : q->head;
     if (!node) { if (locked) fr_mutex_unlock(q->lock); return NULL; }
-    if (node->prev) node->prev->next = node->next;
-    else q->head = node->next;
-    if (node->next) node->next->prev = node->prev;
-    else q->tail = node->prev;
+    fr_native_node_t *prev = steal ? node->prev : NULL;
+    fr_native_node_t *next = steal ? NULL : node->next;
+    if (prev) prev->next = next;
+    else q->head = next;
+    if (next) next->prev = prev;
+    else q->tail = prev;
     q->count--;
     if (arg_out) *arg_out = node->arg;
     fr_native_fn fn = node->fn;

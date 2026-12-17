@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "forge/platform.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -139,13 +140,15 @@ void fr_platform_sleep_forever(void) {
 
 ssize_t fr_sock_send(int fd, const void *buf, size_t len) {
 #if defined(FORGE_OS_WINDOWS)
-    return send((SOCKET)fd, (const char *)buf, (int)len, 0);
+    return send((SOCKET)fd, (const char *)buf, len > INT_MAX ? INT_MAX : (int)len, 0);
 #else
+    if (len > (size_t)SSIZE_MAX) len = (size_t)SSIZE_MAX;
     ssize_t sent = 0;
-    const char *p = (const char *)buf;
+    const char *p = buf;
     while ((size_t)sent < len) {
         ssize_t n = send(fd, p + sent, len - (size_t)sent, MSG_NOSIGNAL);
-        if (n <= 0) return n;
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return sent ? sent : n;
         sent += n;
     }
     return sent;
@@ -154,7 +157,7 @@ ssize_t fr_sock_send(int fd, const void *buf, size_t len) {
 
 ssize_t fr_sock_recv(int fd, void *buf, size_t len) {
 #if defined(FORGE_OS_WINDOWS)
-    return recv((SOCKET)fd, (char *)buf, (int)len, 0);
+    return recv((SOCKET)fd, (char *)buf, len > INT_MAX ? INT_MAX : (int)len, 0);
 #else
     for (;;) {
         ssize_t n = recv(fd, buf, len, 0);

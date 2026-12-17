@@ -13,6 +13,17 @@ static atomic_int fail_push, failed_pushes, fail_start, failed_starts;
 static atomic_int observe_waits, worker_idle, failed_wake_seen, controller_returned;
 static _Atomic(fr_cond_t *) controller_cond;
 static _Thread_local int is_controller;
+static _Thread_local int stall_sender;
+static atomic_int stalled, resume_sender;
+void __real_fr_mutex_unlock(fr_mutex_t *);
+void __wrap_fr_mutex_unlock(fr_mutex_t *mutex) {
+    __real_fr_mutex_unlock(mutex);
+    if (stall_sender) {
+        stall_sender = 0;
+        atomic_store(&stalled, 1);
+        while (!atomic_load(&resume_sender)) fr_thread_yield();
+    }
+}
 void __real_fr_cond_wait(fr_cond_t *, fr_mutex_t *);
 void __wrap_fr_cond_wait(fr_cond_t *c, fr_mutex_t *m) {
     if (atomic_load(&observe_waits)) {
@@ -218,11 +229,86 @@ static void wake_during_native(void) {
     fr_scheduler_destroy(s);
     destroy_gate(&g);
 }
+
+typedef struct { gate_t *g; int completed; } parking_t;
+static fr_coro_status_t pause_before_park(fr_coro_t *coro, void *arg) {
+    parking_t *state = arg;
+    fr_msg_t msg;
+    if (!fr_try_recv(fr_coro_process(coro), &msg)) {
+        gate(state->g);
+        return FR_CORO_WAITING_RECV;
+    }
+    CHECK(msg.tag == 21 && msg.value == 34);
+    fr_msg_free_payload(&msg);
+    state->completed++;
+    return FR_CORO_DONE;
+}
+static void publish_before_park(void) {
+    fr_scheduler_t *s = fr_scheduler_create(1);
+    fr_process_t *p = fr_process_create("send-before-park");
+    CHECK(s && p);
+    gate_t g = make_gate();
+    parking_t *state = malloc(sizeof(*state));
+    CHECK(state);
+    *state = (parking_t){ .g = &g };
+    fr_scheduler_add_process(s, p);
+    CHECK(fr_coro_spawn(p, pause_before_park, state, sizeof(*state)));
+    fr_scheduler_start(s);
+    wait_gate(&g);
+    CHECK(fr_send(p, 21, 34, NULL, 0));
+    release_gate(&g);
+    fr_scheduler_run(s);
+    CHECK(state->completed == 1);
+    fr_scheduler_destroy(s);
+    destroy_gate(&g);
+}
 static void *run_pool(void *arg) {
     is_controller = 1;
     fr_scheduler_run(arg);
     atomic_store(&controller_returned, 1);
     return NULL;
+}
+
+static void *pause_publication(void *p) {
+    stall_sender = 1;
+    CHECK(fr_send(p, 17, 43, NULL, 0));
+    return NULL;
+}
+
+static void test_independent_receiver_wake(void) {
+    fr_scheduler_t *s = fr_scheduler_create(1);
+    fr_process_t *p = fr_process_create("interleaved-receiver-wake");
+    CHECK(s && p);
+    fr_scheduler_add_process(s, p);
+    receiver_t *receivers[2];
+    for (int i = 0; i < 2; i++) {
+        receivers[i] = calloc(1, sizeof(*receivers[i]));
+        CHECK(receivers[i]);
+        atomic_init(&receivers[i]->waiting, 0);
+        atomic_init(&receivers[i]->completed, 0);
+        CHECK(fr_coro_spawn(p, receive, receivers[i], sizeof(*receivers[i])));
+    }
+    gate_t g = make_gate();
+    CHECK(!fr_sched_pool_submit(s, gate, &g));
+    fr_scheduler_start(s);
+    wait_gate(&g); /* Both receivers parked before the sole worker claimed native work. */
+    CHECK(atomic_load(&receivers[0]->waiting) && atomic_load(&receivers[1]->waiting));
+    fr_thread_t *stopper;
+    CHECK(!fr_thread_start(&stopper, stop_pool, s));
+    while (fr_sched_pool_available()) fr_thread_yield();
+    release_gate(&g);
+    CHECK(!fr_thread_join(stopper));
+
+    fr_thread_t *sender;
+    CHECK(!fr_thread_start(&sender, pause_publication, p));
+    while (!atomic_load(&stalled)) fr_thread_yield();
+    CHECK(fr_send(p, 17, 43, NULL, 0));
+    fr_scheduler_run(s); /* The second sender alone wakes the retained waiters. */
+    CHECK(atomic_load(&receivers[0]->completed) && atomic_load(&receivers[1]->completed));
+    atomic_store(&resume_sender, 1);
+    CHECK(!fr_thread_join(sender));
+    fr_scheduler_destroy(s);
+    destroy_gate(&g);
 }
 static void failed_external_wake(void) {
     fr_scheduler_t *s = fr_scheduler_create(1);
@@ -264,6 +350,8 @@ int main(int argc, char **argv) {
     partial_workers();
     push_failures();
     wake_during_native();
+    publish_before_park();
+    test_independent_receiver_wake();
     failed_external_wake();
     CHECK(atomic_load(&fail_push) == 0 && atomic_load(&fail_start) == 0);
     return 0;

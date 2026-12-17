@@ -9,6 +9,8 @@ typedef struct fr_coro fr_coro_t;
 typedef void (*fr_event_cb_t)(fr_event_loop_t *loop, int fd, uint32_t events, void *userdata);
 
 fr_event_loop_t *fr_event_loop_create(void);
+/* Quiesce polling and registration before destroying the loop. Keep callback
+ * userdata live until all pollers that could dispatch it have returned. */
 void fr_event_loop_destroy(fr_event_loop_t *loop);
 int fr_event_loop_add(fr_event_loop_t *loop, int fd, uint32_t events, void *userdata);
 int fr_event_loop_mod(fr_event_loop_t *loop, int fd, uint32_t events, void *userdata);

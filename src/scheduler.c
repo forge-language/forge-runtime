@@ -1,12 +1,16 @@
 #include "forge_runtime.h"
+#include "arena_internal.h"
 #include "work_queue.h"
 #include "forge/event.h"
 #include "forge/platform.h"
 #include "forge/thread.h"
 #include <stdlib.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 #include <stdatomic.h>
 #include <assert.h>
+#include <limits.h>
 
 static char *fr_strdup(const char *s) {
     size_t n = strlen(s);
@@ -18,28 +22,28 @@ static char *fr_strdup(const char *s) {
 
 #define MAILBOX_CAP 256
 
-typedef struct fr_mailbox {
-    fr_msg_t msgs[MAILBOX_CAP];
-    size_t head;
-    size_t tail;
-    size_t count;
-} fr_mailbox_t;
+typedef struct {
+    int tag;
+    int64_t value;
+    void *payload;
+    size_t payload_size;
+} fr_mailbox_entry_t;
 
 struct fr_coro {
-    int id;
     fr_coro_fn fn;
     void *state;
-    size_t state_size;
+    /* The zero-size callback state stays writable, malloc-aligned and distinct from its handle. */
+    _Alignas(max_align_t) unsigned char empty_state;
+    bool on_queue;
+    bool executing;
+    bool counted_active;
+    bool counted_io;
+    bool await_ready;
     fr_coro_status_t status;
     int step;
-    int on_queue;
-    int executing;
-    int counted_active;
-    int counted_io;
-    fr_process_t *proc;
+    int id;
     int await_fd;
-    uint32_t await_events;
-    int await_ready;
+    fr_process_t *proc;
     struct fr_coro *next;
     fr_arena_t *arena;
 };
@@ -47,12 +51,17 @@ struct fr_coro {
 struct fr_process {
     char *name;
     fr_scheduler_t *sched;
-    fr_mailbox_t mailbox;
+    size_t mailbox_head;
+    size_t mailbox_count;
     fr_coro_t *coros;
     fr_coro_t *coro_tail;
     int next_coro_id;
+    int has_recv_waiters; /* Protected by the scheduler lock. */
     fr_coro_fn receive_handler;
     size_t receive_state_size;
+    fr_message_handler_fn on_message;
+    fr_process_t *handler_next;
+    int handler_scheduled;
     int is_supervisor;
     fr_restart_policy_t restart_policy;
     fr_process_t **children;
@@ -61,6 +70,7 @@ struct fr_process {
     fr_mutex_t *lock;
     fr_cond_t *msg_cond;
     struct fr_process *next;
+    fr_mailbox_entry_t messages[];
 };
 
 struct fr_scheduler {
@@ -71,6 +81,8 @@ struct fr_scheduler {
     int stopping;
     size_t runnable;
     size_t active_coros;
+    fr_process_t *handler_head, *handler_tail;
+    size_t executing_handlers;
     size_t waiting_io;
     unsigned next_queue;
     unsigned next_worker;
@@ -127,19 +139,21 @@ static int default_worker_count(int n) {
     return cpus > 0 ? (int)cpus : 4;
 }
 
-static int mailbox_push(fr_mailbox_t *mb, fr_msg_t msg) {
-    if (mb->count >= MAILBOX_CAP) return 0;
-    mb->msgs[mb->tail] = msg;
-    mb->tail = (mb->tail + 1) % MAILBOX_CAP;
-    mb->count++;
+static int mailbox_push(fr_process_t *proc, fr_mailbox_entry_t msg) {
+    if (proc->mailbox_count >= MAILBOX_CAP) return 0;
+    size_t tail = (proc->mailbox_head + proc->mailbox_count) % MAILBOX_CAP;
+    proc->messages[tail] = msg;
+    proc->mailbox_count++;
     return 1;
 }
 
-static int mailbox_pop(fr_mailbox_t *mb, fr_msg_t *out) {
-    if (mb->count == 0) return 0;
-    *out = mb->msgs[mb->head];
-    mb->head = (mb->head + 1) % MAILBOX_CAP;
-    mb->count--;
+static int mailbox_pop(fr_process_t *proc, fr_msg_t *out) {
+    if (proc->mailbox_count == 0) return 0;
+    const fr_mailbox_entry_t *entry = &proc->messages[proc->mailbox_head];
+    *out = (fr_msg_t){ .tag = entry->tag, .value = entry->value, .payload = entry->payload,
+                       .payload_size = entry->payload_size, .owns_payload = entry->payload != NULL };
+    proc->mailbox_head = (proc->mailbox_head + 1) % MAILBOX_CAP;
+    proc->mailbox_count--;
     return 1;
 }
 
@@ -235,9 +249,51 @@ typedef struct {
 /* The run-loop predicate needs a completion wake only when all work is done.
  * I/O registration has its own wake, and stop still broadcasts to all waiters.
  * Test this predicate while holding the same mutex as fr_scheduler_run. */
+static int scheduler_drained_locked(fr_scheduler_t *sched) {
+    return !sched->active_coros && !sched->native_pending &&
+           !sched->handler_head && !sched->executing_handlers;
+}
+
 static void notify_completion_locked(fr_scheduler_t *sched) {
-    if (sched->active_coros == 0 && sched->native_pending == 0)
-        fr_cond_signal(sched->state_cond);
+    if (scheduler_drained_locked(sched)) fr_cond_signal(sched->state_cond);
+}
+
+/* Each process owns one ready-list link. Keep it scheduled across a callback
+ * so a concurrent send cannot publish another invocation of the same actor. */
+static void schedule_handler_locked(fr_scheduler_t *sched, fr_process_t *proc) {
+    if (!proc->on_message || proc->handler_scheduled) return;
+    proc->handler_scheduled = 1;
+    if (sched->handler_tail) sched->handler_tail->handler_next = proc;
+    else sched->handler_head = proc;
+    sched->handler_tail = proc;
+    fr_cond_signal(sched->idle_cond);
+}
+
+static void dispatch_handler_locked(fr_scheduler_t *sched, fr_arena_t **worker_arena) {
+    fr_process_t *proc = sched->handler_head;
+    sched->handler_head = proc->handler_next;
+    if (!sched->handler_head) sched->handler_tail = NULL;
+    proc->handler_next = NULL;
+
+    fr_msg_t msg;
+    fr_mutex_lock(proc->lock);
+    if (mailbox_pop(proc, &msg)) {
+        sched->executing_handlers++;
+        fr_mutex_unlock(proc->lock);
+        fr_mutex_unlock(sched->lock);
+        fr_arena_bind_handler(worker_arena);
+        proc->on_message(proc, &msg);
+        fr_arena_bind_handler(NULL);
+        fr_arena_reset(*worker_arena);
+        fr_msg_free_payload(&msg);
+        fr_mutex_lock(sched->lock);
+        fr_mutex_lock(proc->lock);
+        sched->executing_handlers--;
+    }
+    proc->handler_scheduled = 0;
+    if (proc->mailbox_count) schedule_handler_locked(sched, proc);
+    fr_mutex_unlock(proc->lock);
+    notify_completion_locked(sched);
 }
 
 static void *worker_main(void *arg) {
@@ -250,13 +306,23 @@ static void *worker_main(void *arg) {
      * mask; placement policy belongs to the caller and the OS scheduler. */
     tls_worker_id = wid;
     tls_worker_scheduler = sched;
+    int last_was_handler = 0;
+    fr_arena_t *handler_arena = NULL;
 
     for (;;) {
         fr_mutex_lock(sched->lock);
         check_dispatch_inventory_locked(sched);
-        while (sched->running && sched->runnable == 0)
+        while (sched->running && sched->runnable == 0 && !sched->handler_head)
             fr_cond_wait(sched->idle_cond, sched->lock);
         if (!sched->running) { fr_mutex_unlock(sched->lock); break; }
+
+        if (sched->handler_head && (!last_was_handler || !sched->runnable)) {
+            dispatch_handler_locked(sched, &handler_arena);
+            last_was_handler = 1;
+            fr_mutex_unlock(sched->lock);
+            continue;
+        }
+        last_was_handler = 0;
 
         fr_coro_t *coro = NULL;
         /* Only this scheduler can access these queue objects, and all its
@@ -296,7 +362,8 @@ static void *worker_main(void *arg) {
                 status = FR_CORO_RUNNING;
             if (status == FR_CORO_WAITING_RECV) {
                 fr_mutex_lock(coro->proc->lock);
-                if (coro->proc->mailbox.count > 0) status = FR_CORO_RUNNING;
+                if (coro->proc->mailbox_count > 0) status = FR_CORO_RUNNING;
+                else coro->proc->has_recv_waiters = 1;
                 fr_mutex_unlock(coro->proc->lock);
             }
             coro->status = status;
@@ -334,6 +401,10 @@ static void *worker_main(void *arg) {
         }
         fr_mutex_unlock(sched->lock);
     }
+    fr_arena_destroy(handler_arena);
+#ifdef FR_MINGW_HANDLER_TLS
+    fr_arena_retire_handler();
+#endif
     tls_worker_id = -1;
     tls_worker_scheduler = NULL;
     return NULL;
@@ -351,6 +422,7 @@ fr_scheduler_t *fr_scheduler_create(int worker_count) {
     s->lock = fr_mutex_create();
     s->idle_cond = fr_cond_create();
     s->state_cond = fr_cond_create();
+    /* Both queue arrays are zero-initialized and guarded exclusively by s->lock. */
     s->worker_queues = (fr_run_queue_t *)calloc((size_t)s->worker_count, sizeof(fr_run_queue_t));
     s->native_queues = (fr_native_queue_t *)calloc((size_t)s->worker_count, sizeof(fr_native_queue_t));
     s->workers = (fr_thread_t **)calloc((size_t)s->worker_count, sizeof(fr_thread_t *));
@@ -358,14 +430,6 @@ fr_scheduler_t *fr_scheduler_create(int worker_count) {
         !s->worker_queues || !s->native_queues || !s->workers) {
         fr_scheduler_destroy(s);
         return NULL;
-    }
-    for (int i = 0; i < s->worker_count; i++) {
-        fr_run_queue_init(&s->worker_queues[i]);
-        fr_native_queue_init(&s->native_queues[i]);
-        if (!s->worker_queues[i].lock || !s->native_queues[i].lock) {
-            fr_scheduler_destroy(s);
-            return NULL;
-        }
     }
     fr_arena_set_coro_provider(scheduler_coro_arena_provider);
     return s;
@@ -404,13 +468,13 @@ void fr_scheduler_destroy(fr_scheduler_t *sched) {
 
 static void scheduler_start_workers(fr_scheduler_t *sched) {
     if (!sched || sched->workers_started) return;
-    sched->workers_started = 1;
     for (int i = 0; i < sched->worker_count; i++) {
         fr_worker_arg_t *wa = (fr_worker_arg_t *)malloc(sizeof(fr_worker_arg_t));
         if (!wa) continue;
         wa->sched = sched;
         wa->wid = i;
         if (fr_thread_start(&sched->workers[i], worker_main, wa) != 0) free(wa);
+        else sched->workers_started = 1;
     }
 }
 
@@ -419,9 +483,10 @@ void fr_scheduler_start(fr_scheduler_t *sched) {
     fr_mutex_lock(sched->lock);
     while (sched->stopping) fr_cond_wait(sched->idle_cond, sched->lock);
     sched->running = 1;
-    fr_scheduler_set_global(sched);
     scan_enqueue_runnable(sched);
     scheduler_start_workers(sched);
+    if (sched->workers_started) fr_scheduler_set_global(sched);
+    else sched->running = 0; /* Retain pending work for a later successful start. */
     fr_mutex_unlock(sched->lock);
 }
 
@@ -596,8 +661,17 @@ void fr_sched_pool_spawn_indexed(fr_sched_native_fn2_t fn, int64_t count) {
 }
 
 void fr_scheduler_add_process(fr_scheduler_t *sched, fr_process_t *proc) {
+    if (!sched || !proc) return;
     fr_mutex_lock(sched->lock);
+    fr_mutex_lock(proc->lock);
+    if (proc->sched) {
+        fr_mutex_unlock(proc->lock);
+        fr_mutex_unlock(sched->lock);
+        return;
+    }
     proc->sched = sched;
+    if (proc->mailbox_count) schedule_handler_locked(sched, proc);
+    fr_mutex_unlock(proc->lock);
     proc->worker_id = (int)(sched->next_worker++ % (unsigned)sched->worker_count);
     proc->next = sched->processes;
     sched->processes = proc;
@@ -621,7 +695,7 @@ void fr_scheduler_run(fr_scheduler_t *sched) {
     fr_scheduler_start(sched);
     fr_mutex_lock(sched->lock);
     while (sched->running) {
-        if (sched->active_coros == 0 && sched->native_pending == 0) break;
+        if (scheduler_drained_locked(sched)) break;
         if (sched->waiting_io > 0) {
             /* Never hold state across a blocking poll: callbacks and workers
              * need it to publish readiness/completion. Stop latency is bounded. */
@@ -639,8 +713,10 @@ void fr_scheduler_run(fr_scheduler_t *sched) {
 }
 
 fr_process_t *fr_process_create(const char *name) {
-    fr_process_t *p = (fr_process_t *)calloc(1, sizeof(fr_process_t));
+    /* Reserve every slot up front. Only the occupied ring interval is initialized. */
+    fr_process_t *p = malloc(sizeof(*p) + MAILBOX_CAP * sizeof(*p->messages));
     if (!p) return NULL;
+    *p = (fr_process_t){0};
     p->name = fr_strdup(name ? name : "process");
     p->next_coro_id = 1;
     p->lock = fr_mutex_create();
@@ -657,14 +733,13 @@ void fr_process_destroy(fr_process_t *proc) {
     fr_coro_t *c = proc->coros;
     while (c) {
         fr_coro_t *next = c->next;
-        free(c->state);
+        if (c->state != &c->empty_state) free(c->state);
         fr_arena_destroy(c->arena);
         free(c);
         c = next;
     }
-    for (size_t i = 0; i < proc->mailbox.count; i++) {
-        fr_msg_t *m = &proc->mailbox.msgs[(proc->mailbox.head + i) % MAILBOX_CAP];
-        if (m->owns_payload && m->payload) free(m->payload);
+    for (size_t i = 0; i < proc->mailbox_count; i++) {
+        free(proc->messages[(proc->mailbox_head + i) % MAILBOX_CAP].payload);
     }
     fr_mutex_destroy(proc->lock);
     fr_cond_destroy(proc->msg_cond);
@@ -674,7 +749,11 @@ void fr_process_destroy(fr_process_t *proc) {
 }
 
 fr_scheduler_t *fr_process_scheduler(fr_process_t *proc) {
-    return proc->sched;
+    if (!proc) return NULL;
+    fr_mutex_lock(proc->lock);
+    fr_scheduler_t *sched = proc->sched;
+    fr_mutex_unlock(proc->lock);
+    return sched;
 }
 
 const char *fr_process_name(fr_process_t *proc) {
@@ -686,39 +765,48 @@ void fr_process_set_receive_handler(fr_process_t *proc, fr_coro_fn handler, size
     proc->receive_state_size = state_size;
 }
 
+void fr_process_set_message_handler(fr_process_t *proc, fr_message_handler_fn handler) {
+    if (!proc) return;
+    fr_mutex_lock(proc->lock);
+    if (!proc->sched) proc->on_message = handler;
+    fr_mutex_unlock(proc->lock);
+}
+
 fr_coro_t *fr_coro_spawn(fr_process_t *proc, fr_coro_fn fn, void *init_state, size_t state_size) {
+    if (!proc || !fn || (state_size && !init_state)) return NULL;
     fr_coro_t *c = (fr_coro_t *)calloc(1, sizeof(fr_coro_t));
     if (!c) return NULL;
-    if (!fn || (state_size && !init_state)) { free(c); return NULL; }
     c->fn = fn;
-    c->state_size = state_size;
     if (state_size) {
         /* Generated spawn stubs already build an owned, initialized state
          * object. Keep it instead of allocating, copying, and freeing it. */
         c->state = init_state;
     } else {
-        c->state = malloc(1);
-        if (!c->state) {
-            free(c);
-            return NULL;
-        }
+        c->state = &c->empty_state;
         free(init_state);
     }
     c->status = FR_CORO_RUNNING;
     c->step = 0;
     c->proc = proc;
     c->await_fd = -1;
-    if (proc->sched) fr_mutex_lock(proc->sched->lock);
-    fr_mutex_lock(proc->lock);
+    /* Before attachment the process guards its coroutine list. Attachment
+     * transfers that list to one scheduler for the rest of its lifetime. */
+    fr_mutex_t *guard = proc->lock;
+    fr_mutex_lock(guard);
+    fr_scheduler_t *sched = proc->sched;
+    if (sched) {
+        fr_mutex_unlock(guard);
+        guard = sched->lock;
+        fr_mutex_lock(guard);
+    }
     c->id = proc->next_coro_id++;
     if (!proc->coros) proc->coros = proc->coro_tail = c;
     else { proc->coro_tail->next = c; proc->coro_tail = c; }
-    fr_mutex_unlock(proc->lock);
-    if (proc->sched) {
-        refresh_coro_counts_locked(proc->sched, c);
-        enqueue_coro_locked(proc->sched, c);
-        fr_mutex_unlock(proc->sched->lock);
+    if (sched) {
+        refresh_coro_counts_locked(sched, c);
+        enqueue_coro_locked(sched, c);
     }
+    fr_mutex_unlock(guard);
     return c;
 }
 
@@ -757,21 +845,26 @@ void fr_coro_set_step(fr_coro_t *coro, int step) {
 int fr_send(fr_process_t *dst, int tag, int64_t value, void *payload, size_t payload_size) {
     /* A send consumes its heap payload even when delivery is impossible. */
     if (!dst) { free(payload); return 0; }
-    fr_msg_t msg = { tag, value, payload, payload_size, payload ? 1 : 0, NULL };
+    fr_mailbox_entry_t msg = { tag, value, payload, payload_size };
     fr_mutex_lock(dst->lock);
-    int accepted = mailbox_push(&dst->mailbox, msg);
+    int accepted = mailbox_push(dst, msg);
+    fr_scheduler_t *sched = dst->sched;
     if (accepted) fr_cond_broadcast(dst->msg_cond);
     fr_mutex_unlock(dst->lock);
     if (!accepted) { free(payload); return 0; }
-    if (dst->sched) {
-        fr_mutex_lock(dst->sched->lock);
-        for (fr_coro_t *c = dst->coros; c; c = c->next) {
-            if (!c->executing && c->status == FR_CORO_WAITING_RECV) {
-                c->status = FR_CORO_RUNNING;
-                enqueue_coro_locked(dst->sched, c);
+    if (sched) {
+        fr_mutex_lock(sched->lock);
+        schedule_handler_locked(sched, dst);
+        if (dst->has_recv_waiters) {
+            dst->has_recv_waiters = 0;
+            for (fr_coro_t *c = dst->coros; c; c = c->next) {
+                if (!c->executing && c->status == FR_CORO_WAITING_RECV) {
+                    c->status = FR_CORO_RUNNING;
+                    enqueue_coro_locked(sched, c);
+                }
             }
         }
-        fr_mutex_unlock(dst->sched->lock);
+        fr_mutex_unlock(sched->lock);
     }
     return 1;
 }
@@ -779,7 +872,7 @@ int fr_send(fr_process_t *dst, int tag, int64_t value, void *payload, size_t pay
 int fr_try_recv(fr_process_t *self, fr_msg_t *out) {
     if (!self || !out) return 0;
     fr_mutex_lock(self->lock);
-    int ok = mailbox_pop(&self->mailbox, out);
+    int ok = mailbox_pop(self, out);
     fr_mutex_unlock(self->lock);
     return ok;
 }
@@ -787,7 +880,7 @@ int fr_try_recv(fr_process_t *self, fr_msg_t *out) {
 int fr_recv(fr_process_t *self, fr_msg_t *out) {
     if (!self || !out) return 0;
     fr_mutex_lock(self->lock);
-    while (!mailbox_pop(&self->mailbox, out)) {
+    while (!mailbox_pop(self, out)) {
         fr_cond_wait(self->msg_cond, self->lock);
     }
     fr_mutex_unlock(self->lock);
@@ -804,7 +897,7 @@ void fr_msg_free_payload(fr_msg_t *msg) {
 
 int64_t fr_await_fd(fr_coro_t *coro, int64_t fd, uint32_t events) {
     if (!coro) return 1;
-    if (!coro->proc || !coro->proc->sched || fd < 0) return -1;
+    if (!coro->proc || !coro->proc->sched || fd < 0 || fd > INT_MAX) return -1;
     fr_scheduler_t *sched = coro->proc->sched;
     fr_mutex_lock(sched->lock);
     if (coro->await_ready && coro->await_fd == (int)fd) {
@@ -815,7 +908,6 @@ int64_t fr_await_fd(fr_coro_t *coro, int64_t fd, uint32_t events) {
         return 1;
     }
     coro->await_fd = (int)fd;
-    coro->await_events = events;
     coro->await_ready = 0;
     coro->status = FR_CORO_WAITING_IO;
     int ok = fr_event_loop_add(sched->event_loop, (int)fd, events | FR_EVENT_ONESHOT, coro);
@@ -851,7 +943,7 @@ int fr_event_poll(fr_scheduler_t *sched, int timeout_ms) {
 }
 
 int64_t fr_event_add_read(fr_scheduler_t *sched, int64_t fd) {
-    if (!sched || !sched->event_loop || fd < 0) return -1;
+    if (!sched || !sched->event_loop || fd < 0 || fd > INT_MAX) return -1;
     if (fr_event_loop_add(sched->event_loop, (int)fd, FR_EVENT_READ, NULL) < 0) return -1;
     return fd;
 }
