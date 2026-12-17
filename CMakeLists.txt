@@ -22,7 +22,7 @@ if(FORGE_SANITIZE)
 endif()
 
 add_library(forge_runtime STATIC
-    src/arena.c src/scheduler.c src/work_queue.c src/event_loop.c
+    src/arena.c src/handle.c src/scheduler.c src/work_queue.c src/event_loop.c
     src/ownership.c src/platform.c src/thread.c src/work_queue_owned.c)
 add_library(ForgeRuntime::runtime ALIAS forge_runtime)
 set_target_properties(forge_runtime PROPERTIES EXPORT_NAME runtime)
@@ -54,7 +54,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ForgeRuntimeConfig.cmake"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ForgeRuntime)
 include(CTest)
 if(BUILD_TESTING)
-    set(runtime_tests arena work_queue mailbox actor_handler coroutine_state)
+    set(runtime_tests arena handle work_queue mailbox actor_handler coroutine_state)
     if(WIN32)
         list(APPEND runtime_tests platform_temp windows_event windows_arena)
     endif()
