@@ -997,16 +997,16 @@ void fr_coro_set_step(fr_coro_t *coro, int step) {
     if (coro) coro->step = step;
 }
 
-int fr_send(fr_process_t *dst, int tag, int64_t value, void *payload, size_t payload_size) {
+int fr_send_status(fr_process_t *dst, int tag, int64_t value, void *payload, size_t payload_size) {
     /* A send consumes its heap payload even when delivery is impossible. */
-    if (!dst) { free(payload); return 0; }
+    if (!dst) { free(payload); return FR_SEND_DEAD; }
     fr_mailbox_entry_t msg = { tag, value, payload, payload_size };
     fr_mutex_lock(dst->lock);
     int accepted = mailbox_push(dst, msg);
     fr_scheduler_t *sched = dst->sched;
     if (accepted) fr_cond_broadcast(dst->msg_cond);
     fr_mutex_unlock(dst->lock);
-    if (!accepted) { free(payload); return 0; }
+    if (!accepted) { free(payload); return FR_SEND_FULL; }
     if (sched) {
         fr_mutex_lock(sched->lock);
         schedule_handler_locked(sched, dst);
@@ -1021,16 +1021,23 @@ int fr_send(fr_process_t *dst, int tag, int64_t value, void *payload, size_t pay
         }
         fr_mutex_unlock(sched->lock);
     }
-    return 1;
+    return FR_SEND_DELIVERED;
+}
+
+int fr_send_status_handle(int64_t dst, int tag, int64_t value, void *payload, size_t payload_size) {
+    /* The pin spans the scheduler section, which still touches dst. */
+    fr_process_t *proc = fr_process_pin(dst);
+    int status = fr_send_status(proc, tag, value, payload, payload_size);
+    if (proc) fr_process_unpin(dst);
+    return status;
+}
+
+int fr_send(fr_process_t *dst, int tag, int64_t value, void *payload, size_t payload_size) {
+    return fr_send_status(dst, tag, value, payload, payload_size) == FR_SEND_DELIVERED;
 }
 
 int fr_send_handle(int64_t dst, int tag, int64_t value, void *payload, size_t payload_size) {
-    /* The pin spans the scheduler section, which still touches dst. */
-    fr_process_t *proc = fr_process_pin(dst);
-    if (!proc) { free(payload); return 0; }
-    int accepted = fr_send(proc, tag, value, payload, payload_size);
-    fr_process_unpin(dst);
-    return accepted;
+    return fr_send_status_handle(dst, tag, value, payload, payload_size) == FR_SEND_DELIVERED;
 }
 
 int fr_try_recv(fr_process_t *self, fr_msg_t *out) {

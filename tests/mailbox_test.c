@@ -72,6 +72,21 @@ static void test_receive_wake(void) {
 int main(void) {
     test_mailbox_overflow();
     test_receive_wake();
+    fr_process_t *dst = fr_process_create("status");
+    CHECK(dst);
+    int64_t handle = fr_process_handle(dst);
+    for (int i = 0; i < 1000; ++i) {
+        void *payload = malloc(1);
+        CHECK(payload);
+        int status = fr_send_status_handle(handle, 0, i, payload, 1);
+        CHECK(status == (i < 256 ? FR_SEND_DELIVERED : FR_SEND_FULL));
+    }
+    CHECK(fr_send_status(dst, 0, 0, NULL, 0) == FR_SEND_FULL);
+    CHECK(fr_send_handle(handle, 0, 0, NULL, 0) == 0);
+    fr_process_destroy(dst);
+    CHECK(fr_send_status(NULL, 0, 0, NULL, 0) == FR_SEND_DEAD);
+    CHECK(fr_send_status_handle(0, 0, 0, NULL, 0) == FR_SEND_DEAD);
+    CHECK(fr_send_status_handle(handle, 0, 0, NULL, 0) == FR_SEND_DEAD);
     fr_process_t *p = fr_process_create("wrap");
     CHECK(p);
     for (int cycle = 0; cycle < 3; cycle++) {

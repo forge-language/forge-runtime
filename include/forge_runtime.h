@@ -147,6 +147,12 @@ fr_coro_t *fr_coro_current(void);
  * on a different OS thread. */
 fr_arena_t *fr_coro_get_arena(fr_coro_t *coro);
 
+/* Codes match Forge SendStatus discriminants. All sends consume payload.
+ * Keep raw destinations alive; handle sends report DEAD for stale or zero tokens. */
+enum { FR_SEND_DELIVERED = 0, FR_SEND_FULL = 1, FR_SEND_DEAD = 2 };
+int fr_send_status(fr_process_t *dst, int tag, int64_t value, void *payload, size_t payload_size);
+int fr_send_status_handle(int64_t dst, int tag, int64_t value, void *payload, size_t payload_size);
+
 /* Returns 1 if enqueued, 0 if the mailbox is full or the destination is NULL.
  * A heap payload is consumed in either case: the receiver owns an accepted
  * payload; a rejected payload is freed here. The caller must not reuse the
