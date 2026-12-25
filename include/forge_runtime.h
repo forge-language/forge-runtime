@@ -163,6 +163,11 @@ int fr_send(fr_process_t *dst, int tag, int64_t value, void *payload, size_t pay
  * forms consume the payload whatever the outcome. */
 int fr_send_handle(int64_t dst, int tag, int64_t value, void *payload, size_t payload_size);
 int fr_try_recv(fr_process_t *self, fr_msg_t *out);
+/* Configure before starting workers. NULL restores monotonic milliseconds. */
+void fr_scheduler_set_clock(fr_scheduler_t *sched, int64_t (*clock_ms)(void));
+/* Positive tag. Negative timeout waits indefinitely. Returns 1 for delivery,
+ * 0 to suspend with FR_CORO_WAITING_RECV, -1 for timeout. */
+int fr_coro_recv_tag(fr_coro_t *coro, int tag, int64_t timeout_ms, fr_msg_t *out);
 int fr_recv(fr_process_t *self, fr_msg_t *out);
 void fr_msg_free_payload(fr_msg_t *msg);
 

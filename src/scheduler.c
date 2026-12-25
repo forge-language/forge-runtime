@@ -14,6 +14,11 @@
 #include <limits.h>
 #include <setjmp.h>
 #include <stdio.h>
+#ifdef FORGE_OS_WINDOWS
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 static char *fr_strdup(const char *s) {
     size_t n = strlen(s);
@@ -46,6 +51,11 @@ struct fr_coro {
     int step;
     int id;
     int await_fd;
+    int recv_tag;
+    bool timed;
+    bool timer_armed;
+    int64_t deadline;
+    fr_coro_t *timer_next;
     fr_process_t *proc;
     struct fr_coro *next;
     fr_arena_t *arena;
@@ -92,6 +102,8 @@ struct fr_scheduler {
     fr_process_t *handler_head, *handler_tail;
     size_t executing_handlers;
     size_t waiting_io;
+    fr_coro_t *timers;
+    int64_t (*clock_ms)(void);
     unsigned next_queue;
     unsigned next_worker;
     int native_pending;
@@ -155,14 +167,77 @@ static int mailbox_push(fr_process_t *proc, fr_mailbox_entry_t msg) {
     return 1;
 }
 
-static int mailbox_pop(fr_process_t *proc, fr_msg_t *out) {
-    if (proc->mailbox_count == 0) return 0;
-    const fr_mailbox_entry_t *entry = &proc->messages[proc->mailbox_head];
+static size_t mailbox_find(fr_process_t *proc, int tag) {
+    for (size_t i = 0; i < proc->mailbox_count; i++) {
+        if (!tag || proc->messages[(proc->mailbox_head + i) % MAILBOX_CAP].tag == tag)
+            return i;
+    }
+    return proc->mailbox_count;
+}
+
+static int mailbox_take(fr_process_t *proc, int tag, fr_msg_t *out) {
+    size_t offset = mailbox_find(proc, tag);
+    if (offset == proc->mailbox_count) return 0;
+    const fr_mailbox_entry_t *entry = &proc->messages[(proc->mailbox_head + offset) % MAILBOX_CAP];
     *out = (fr_msg_t){ .tag = entry->tag, .value = entry->value, .payload = entry->payload,
                        .payload_size = entry->payload_size, .owns_payload = entry->payload != NULL };
+    for (; offset; --offset) {
+        size_t pos = proc->mailbox_head + offset;
+        proc->messages[pos % MAILBOX_CAP] = proc->messages[(pos - 1) % MAILBOX_CAP];
+    }
     proc->mailbox_head = (proc->mailbox_head + 1) % MAILBOX_CAP;
     proc->mailbox_count--;
     return 1;
+}
+
+static int mailbox_pop(fr_process_t *proc, fr_msg_t *out) {
+    return mailbox_take(proc, 0, out);
+}
+
+void fr_scheduler_set_clock(fr_scheduler_t *sched, int64_t (*clock_ms)(void)) {
+    if (!sched) return;
+    sched->clock_ms = clock_ms;
+}
+
+static int64_t now_ms(fr_scheduler_t *sched) {
+    if (sched && sched->clock_ms) return sched->clock_ms();
+#ifdef FORGE_OS_WINDOWS
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) abort();
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+/* Only parked coroutines are linked. Preserve the original deadline if a
+ * competing receiver wins the message before this worker resumes. */
+static void cancel_timer(fr_scheduler_t *sched, fr_coro_t *c) {
+    if (!c->timer_armed) return;
+    fr_coro_t **link = &sched->timers;
+    while (*link && *link != c) link = &(*link)->timer_next;
+    if (*link) *link = c->timer_next;
+    c->timer_next = NULL;
+    c->timer_armed = false;
+}
+
+int fr_coro_recv_tag(fr_coro_t *c, int tag, int64_t timeout_ms, fr_msg_t *out) {
+    if (!c || !c->proc || !out) return 0;
+    fr_process_t *proc = c->proc;
+    fr_mutex_lock(proc->lock);
+    int result = mailbox_take(proc, tag, out);
+    fr_mutex_unlock(proc->lock);
+    if (!result && timeout_ms >= 0) {
+        int64_t now = now_ms(proc->sched);
+        if (!c->timed) {
+            c->timed = true;
+            c->deadline = timeout_ms > INT64_MAX - now ? INT64_MAX : now + timeout_ms;
+        }
+        if (now >= c->deadline) result = -1;
+    }
+    c->recv_tag = result ? 0 : tag;
+    if (result) c->timed = false;
+    return result;
 }
 
 /* All contribution changes happen under sched->lock, including await while
@@ -316,6 +391,7 @@ static void fail_process(fr_process_t *proc) {
     if (!sched) return;
     for (fr_coro_t *c = proc->coros; c; c = c->next) {
         if (c->executing || c->on_queue) continue;
+        cancel_timer(sched, c);
         c->status = FR_CORO_ERROR;
         refresh_coro_counts_locked(sched, c);
     }
@@ -472,8 +548,21 @@ static void *worker_main(void *arg) {
                 status = FR_CORO_RUNNING;
             if (status == FR_CORO_WAITING_RECV) {
                 fr_mutex_lock(coro->proc->lock);
-                if (coro->proc->mailbox_count > 0) status = FR_CORO_RUNNING;
-                else coro->proc->has_recv_waiters = 1;
+                if (mailbox_find(coro->proc, coro->recv_tag) < coro->proc->mailbox_count) {
+                    status = FR_CORO_RUNNING;
+                } else {
+                    coro->proc->has_recv_waiters = 1;
+                    if (coro->timed) {
+                        assert(!coro->timer_armed);
+                        fr_coro_t **link = &sched->timers;
+                        while (*link && (*link)->deadline < coro->deadline)
+                            link = &(*link)->timer_next;
+                        coro->timer_next = *link;
+                        *link = coro;
+                        coro->timer_armed = true;
+                        fr_cond_signal(sched->state_cond);
+                    }
+                }
                 fr_mutex_unlock(coro->proc->lock);
             }
             coro->status = status;
@@ -550,6 +639,7 @@ static void discard_native(fr_native_fn fn, void *arg);
 void fr_scheduler_destroy(fr_scheduler_t *sched) {
     if (!sched) return;
     fr_scheduler_stop(sched);
+    sched->timers = NULL;
     if (sched->worker_queues) {
         for (int i = 0; i < sched->worker_count; i++) {
             fr_run_queue_destroy(&sched->worker_queues[i]);
@@ -821,11 +911,23 @@ void fr_scheduler_run(fr_scheduler_t *sched) {
     fr_mutex_lock(sched->lock);
     while (sched->running) {
         if (scheduler_drained_locked(sched)) break;
-        if (sched->waiting_io > 0) {
+        int delay = 10;
+        if (sched->timers) {
+            fr_coro_t *c = sched->timers;
+            int64_t now = now_ms(sched);
+            if (now >= c->deadline) {
+                cancel_timer(sched, c);
+                c->status = FR_CORO_RUNNING;
+                enqueue_coro_locked(sched, c);
+                continue;
+            }
+            if (c->deadline - delay < now) delay = (int)(c->deadline - now);
+        }
+        if (sched->waiting_io > 0 || sched->timers) {
             /* Never hold state across a blocking poll: callbacks and workers
              * need it to publish readiness/completion. Stop latency is bounded. */
             fr_mutex_unlock(sched->lock);
-            fr_event_loop_poll(sched->event_loop, 10);
+            fr_event_loop_poll(sched->event_loop, delay);
             fr_mutex_lock(sched->lock);
         } else {
             /* Running jobs and mailbox waiters do not need an event-loop poll.
@@ -1014,6 +1116,11 @@ int fr_send_status(fr_process_t *dst, int tag, int64_t value, void *payload, siz
             dst->has_recv_waiters = 0;
             for (fr_coro_t *c = dst->coros; c; c = c->next) {
                 if (!c->executing && c->status == FR_CORO_WAITING_RECV) {
+                    if (c->recv_tag && c->recv_tag != tag) {
+                        dst->has_recv_waiters = 1;
+                        continue;
+                    }
+                    cancel_timer(sched, c);
                     c->status = FR_CORO_RUNNING;
                     enqueue_coro_locked(sched, c);
                 }
