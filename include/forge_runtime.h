@@ -28,6 +28,27 @@ typedef enum {
 
 typedef fr_coro_status_t (*fr_coro_fn)(fr_coro_t *coro, void *state);
 
+/* Stack records are valid until normal removal or pre-jump cleanup. */
+typedef struct fr_cleanup {
+    struct fr_cleanup *previous;
+    void (*release)(int64_t);
+    int64_t token;
+} fr_cleanup_t;
+void fr_cleanup_push(fr_cleanup_t *entry, void (*release)(int64_t), int64_t token);
+void fr_cleanup_remove(fr_cleanup_t *entry);
+#ifdef __cplusplus
+[[noreturn]]
+#else
+_Noreturn
+#endif
+void fr_trap(const char *message);
+
+typedef void (*fr_init_fn)(fr_process_t *);
+/* Initial declarations run synchronously; dynamic initializers use a worker. */
+void fr_process_init(fr_process_t *proc, fr_init_fn init);
+int fr_process_schedule_init(fr_process_t *proc, fr_init_fn init);
+int fr_process_failed(fr_process_t *proc);
+
 struct fr_msg {
     int tag;
     int64_t value;

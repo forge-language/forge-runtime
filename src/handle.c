@@ -26,8 +26,25 @@ typedef struct pin {
     int64_t token;
     slot_t *slot;
     struct pin *next;
+    uint64_t sequence;
 } pin_t;
 static _Thread_local pin_t local[8], *held;
+static _Thread_local uint64_t sequence;
+
+uint64_t fr_pin_checkpoint(void) { return sequence; }
+
+int fr_mutex_pinned_since(uint64_t checkpoint) {
+    for (pin_t *p = held; p && p->sequence > checkpoint; p = p->next)
+        if (p->slot->kind == FR_HANDLE_MUTEX) return 1;
+    return 0;
+}
+
+void fr_unwind_pins(uint64_t checkpoint) {
+    while (held && held->sequence > checkpoint) {
+        if (held->slot->kind == FR_HANDLE_MUTEX) fr_mutex_unlock(held->slot->ptr);
+        fr_handle_unpin(held->token);
+    }
+}
 
 static slot_t *lookup(int64_t h) {
     uint32_t i = (uint32_t)h;
@@ -89,7 +106,7 @@ void *fr_handle_pin(int64_t h, uint16_t kind) {
     if (!p) { unlock(); return NULL; }
     uint32_t n = s->pins;
     while (!atomic_compare_exchange_weak(&s->pins, &n, n + 1)) {}
-    *p = (pin_t){h, s, held};
+    *p = (pin_t){h, s, held, ++sequence};
     held = p;
     unlock();
     return s->ptr;

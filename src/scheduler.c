@@ -12,6 +12,8 @@
 #include <stdatomic.h>
 #include <assert.h>
 #include <limits.h>
+#include <setjmp.h>
+#include <stdio.h>
 
 static char *fr_strdup(const char *s) {
     size_t n = strlen(s);
@@ -64,6 +66,9 @@ struct fr_process {
     fr_process_t *handler_next;
     int handler_scheduled;
     int is_supervisor;
+    int supervised;
+    atomic_int failed;
+    fr_arena_t *init_arena;
     fr_restart_policy_t restart_policy;
     fr_process_t **children;
     size_t child_count;
@@ -81,6 +86,7 @@ struct fr_scheduler {
     atomic_int running;
     atomic_int workers_started;
     int stopping;
+    atomic_int has_supervisor;
     size_t runnable;
     size_t active_coros;
     fr_process_t *handler_head, *handler_tail;
@@ -260,10 +266,108 @@ static void notify_completion_locked(fr_scheduler_t *sched) {
     if (scheduler_drained_locked(sched)) fr_cond_signal(sched->state_cond);
 }
 
+typedef struct {
+    jmp_buf target;
+    uint64_t checkpoint;
+    fr_cleanup_t *cleanup;
+    int supervised;
+} execution_t;
+
+static _Thread_local execution_t *execution;
+
+void fr_cleanup_push(fr_cleanup_t *entry, void (*release)(int64_t), int64_t token) {
+    if (!execution || !execution->supervised) return;
+    *entry = (fr_cleanup_t){execution->cleanup, release, token};
+    execution->cleanup = entry;
+}
+
+void fr_cleanup_remove(fr_cleanup_t *entry) {
+    if (!execution || !execution->supervised) return;
+    fr_cleanup_t **link = &execution->cleanup;
+    while (*link && *link != entry) link = &(*link)->previous;
+    if (*link) *link = entry->previous;
+}
+
+_Noreturn void fr_trap(const char *message) {
+    if (!execution || !execution->supervised) {
+        fprintf(stderr, "%s\n", message);
+        exit(1);
+    }
+    while (execution->cleanup) {
+        fr_cleanup_t *entry = execution->cleanup;
+        execution->cleanup = entry->previous;
+        entry->release(entry->token);
+    }
+    fr_unwind_pins(execution->checkpoint);
+    longjmp(execution->target, 1);
+}
+
+static void check_suspend(void) {
+    if (execution && fr_mutex_pinned_since(execution->checkpoint))
+        fr_trap("Forge suspension while holding a mutex");
+}
+
+int fr_process_failed(fr_process_t *proc) { return proc->failed; }
+
+static void fail_process(fr_process_t *proc) {
+    fr_scheduler_t *sched = fr_process_scheduler(proc);
+    if (sched) fr_mutex_lock(sched->lock);
+    proc->failed = 1;
+    if (!sched) return;
+    for (fr_coro_t *c = proc->coros; c; c = c->next) {
+        if (c->executing || c->on_queue) continue;
+        c->status = FR_CORO_ERROR;
+        refresh_coro_counts_locked(sched, c);
+    }
+    notify_completion_locked(sched);
+    fr_mutex_unlock(sched->lock);
+}
+
+static fr_coro_status_t run_execution(fr_process_t *proc, fr_coro_t *coro,
+                                      const fr_msg_t *msg, fr_init_fn init) {
+    execution_t *previous = execution;
+    execution_t frame = {.checkpoint = fr_pin_checkpoint(), .supervised = proc->supervised};
+    execution = &frame;
+    if (setjmp(frame.target)) {
+        execution = previous;
+        fail_process(proc);
+        return FR_CORO_ERROR;
+    }
+    fr_coro_status_t status = FR_CORO_DONE;
+    if (init) init(proc);
+    else if (msg) proc->on_message(proc, msg);
+    else {
+        status = coro->fn(coro, coro->state);
+        if (status != FR_CORO_DONE && status != FR_CORO_ERROR) check_suspend();
+    }
+    execution = previous;
+    return status;
+}
+
+void fr_process_init(fr_process_t *proc, fr_init_fn init) {
+    fr_arena_bind_handler(&proc->init_arena);
+    run_execution(proc, NULL, NULL, init);
+    fr_arena_bind_handler(NULL);
+}
+
+static fr_coro_status_t worker_init(fr_coro_t *coro, void *state) {
+    fr_process_init(coro->proc, *(fr_init_fn *)state);
+    return coro->proc->failed ? FR_CORO_ERROR : FR_CORO_DONE;
+}
+
+int fr_process_schedule_init(fr_process_t *proc, fr_init_fn init) {
+    fr_init_fn *state = malloc(sizeof(*state));
+    if (!state) return -1;
+    *state = init;
+    if (fr_coro_spawn(proc, worker_init, state, sizeof(*state))) return 0;
+    free(state);
+    return -1;
+}
+
 /* Each process owns one ready-list link. Keep it scheduled across a callback
  * so a concurrent send cannot publish another invocation of the same actor. */
 static void schedule_handler_locked(fr_scheduler_t *sched, fr_process_t *proc) {
-    if (!proc->on_message || proc->handler_scheduled) return;
+    if (!proc->on_message || proc->handler_scheduled || proc->failed) return;
     proc->handler_scheduled = 1;
     if (sched->handler_tail) sched->handler_tail->handler_next = proc;
     else sched->handler_head = proc;
@@ -284,7 +388,7 @@ static void dispatch_handler_locked(fr_scheduler_t *sched, fr_arena_t **worker_a
         fr_mutex_unlock(proc->lock);
         fr_mutex_unlock(sched->lock);
         fr_arena_bind_handler(worker_arena);
-        proc->on_message(proc, &msg);
+        if (!proc->failed) run_execution(proc, NULL, &msg, NULL);
         fr_arena_bind_handler(NULL);
         fr_arena_reset(*worker_arena);
         fr_msg_free_payload(&msg);
@@ -352,7 +456,10 @@ static void *worker_main(void *arg) {
             tls_current_coro = coro;
             tls_reductions_remaining = &budget;
             while (budget-- > 0 && sched->running) {
-                status = coro->fn(coro, coro->state);
+                if (coro->proc->failed) { status = FR_CORO_ERROR; break; }
+                status = sched->has_supervisor || coro->proc->supervised
+                    ? run_execution(coro->proc, coro, NULL, NULL)
+                    : coro->fn(coro, coro->state);
                 if (status == FR_CORO_YIELDED) status = FR_CORO_RUNNING;
                 if (status != FR_CORO_RUNNING) break;
             }
@@ -360,6 +467,7 @@ static void *worker_main(void *arg) {
             tls_current_coro = NULL;
             fr_mutex_lock(sched->lock);
             coro->executing = 0;
+            if (coro->proc->failed) status = FR_CORO_ERROR;
             if (status == FR_CORO_WAITING_IO && coro->await_ready)
                 status = FR_CORO_RUNNING;
             if (status == FR_CORO_WAITING_RECV) {
@@ -626,7 +734,10 @@ void fr_sched_pool_spawn_indexed(fr_sched_native_fn2_t fn, int64_t count) {
      * batches synchronous and inline; callers outside the pool retain the
      * parallel path below. No extra threads or ownership changes are needed. */
     if (tls_worker_scheduler == sched) {
+        execution_t *previous = execution;
+        execution = NULL;
         for (int64_t i = 0; i < count; i++) fn(i, count);
+        execution = previous;
         return;
     }
 
@@ -683,6 +794,7 @@ void fr_scheduler_add_process(fr_scheduler_t *sched, fr_process_t *proc) {
         return;
     }
     proc->sched = sched;
+    if (proc->is_supervisor) sched->has_supervisor = 1;
     if (proc->mailbox_count) schedule_handler_locked(sched, proc);
     fr_mutex_unlock(proc->lock);
     proc->worker_id = (int)(sched->next_worker++ % (unsigned)sched->worker_count);
@@ -783,6 +895,7 @@ static void process_free(void *ptr) {
     }
     fr_mutex_destroy(proc->lock);
     fr_cond_destroy(proc->msg_cond);
+    fr_arena_destroy(proc->init_arena);
     free(proc->children);
     free(proc->name);
     free(proc);
@@ -852,10 +965,12 @@ fr_coro_t *fr_coro_spawn(fr_process_t *proc, fr_coro_fn fn, void *init_state, si
 
 fr_coro_status_t fr_yield(fr_coro_t *coro) {
     (void)coro;
+    check_suspend();
     return FR_CORO_YIELDED;
 }
 
 int fr_coro_inline_yield(fr_coro_t *coro, int next_step) {
+    check_suspend();
     if (!coro || coro != tls_current_coro || !tls_worker_scheduler ||
         !tls_reductions_remaining || !tls_worker_scheduler->running ||
         *tls_reductions_remaining <= 0) {
@@ -984,6 +1099,7 @@ void fr_supervisor_add_child(fr_process_t *supervisor, fr_process_t *child) {
     children[count - 1] = child;
     supervisor->children = children;
     supervisor->child_count = count;
+    child->supervised = 1;
 }
 
 int fr_event_poll(fr_scheduler_t *sched, int timeout_ms) {
