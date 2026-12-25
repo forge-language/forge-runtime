@@ -158,6 +158,11 @@ static fr_arena_t **current_handler(void) {
 #endif
     return handler_arena;
 }
+fr_arena_t **fr_arena_swap_handler(fr_arena_t **next) {
+    fr_arena_t **previous = current_handler();
+    fr_arena_bind_handler(next);
+    return previous;
+}
 void fr_arena_set_coro_provider(fr_arena_coro_provider_fn fn) { atomic_store(&g_coro_provider, fn); }
 #ifdef _WIN32
 static INIT_ONCE tls_arena_once = INIT_ONCE_STATIC_INIT;

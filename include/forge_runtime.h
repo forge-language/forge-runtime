@@ -17,8 +17,13 @@ typedef enum {
     FR_CORO_WAITING_RECV,
     FR_CORO_WAITING_IO,
     FR_CORO_DONE,
-    FR_CORO_ERROR
+    FR_CORO_ERROR,
+    FR_CORO_WAITING_SLEEP,
+    FR_CORO_WAITING_OFFLOAD,
+    FR_CORO_WAITING_EXT
 } fr_coro_status_t;
+
+#define FR_HAS_CORO_SUSPEND 1
 
 typedef enum {
     FR_RESTART_CORO = 0,
@@ -87,6 +92,12 @@ void fr_scheduler_set_global(fr_scheduler_t *sched);
 typedef int64_t (*fr_sched_native_fn1_t)(int64_t);
 typedef int64_t (*fr_sched_native_fn2_t)(int64_t, int64_t);
 int64_t fr_sched_pool_spawn(fr_sched_native_fn1_t fn, int64_t arg);
+/* Handle-tracked scheduler pool jobs. Each returns a unique positive handle
+ * (> 0), or -1 on failure. Results stay until joined or scheduler teardown.
+ * A worker joining a still-queued job runs it inline with isolated contexts. */
+int64_t fr_sched_pool_spawn_handle(fr_sched_native_fn1_t fn, int64_t arg);
+int fr_sched_pool_join(int64_t handle, int64_t *result_out);
+void fr_sched_pool_join_all(void);
 void fr_sched_pool_spawn_indexed(fr_sched_native_fn2_t fn, int64_t count);
 int fr_sched_pool_available(void);
 int fr_sched_pool_submit(fr_scheduler_t *sched, void (*fn)(void *), void *arg);
@@ -168,6 +179,28 @@ void fr_scheduler_set_clock(fr_scheduler_t *sched, int64_t (*clock_ms)(void));
 /* Positive tag. Negative timeout waits indefinitely. Returns 1 for delivery,
  * 0 to suspend with FR_CORO_WAITING_RECV, -1 for timeout. */
 int fr_coro_recv_tag(fr_coro_t *coro, int tag, int64_t timeout_ms, fr_msg_t *out);
+/* Coroutine sleep on the scheduler timer list (uses the configured clock).
+ * Returns 1 when elapsed (or ms <= 0), 0 to suspend with FR_CORO_WAITING_SLEEP. */
+int fr_coro_sleep_ms(fr_coro_t *coro, int64_t ms);
+
+/* Bounded 16-thread offload pool for blocking calls from coroutines.
+ * Queue-at-capacity suspends the coroutine rather than dropping the job. */
+typedef void (*fr_offload_fn)(void *arg);
+typedef void (*fr_offload_cleanup_fn)(void *arg);
+int fr_coro_offload_poll(fr_coro_t *coro, void **arg_out, int *pending_out);
+/* Returns 1 if a slot is reserved, 0 if full (coro parked), -1 on failure. */
+int fr_coro_offload_reserve(fr_coro_t *coro);
+void fr_coro_offload_cancel_reserve(fr_coro_t *coro);
+int fr_coro_offload_submit(fr_coro_t *coro, fr_offload_fn fn, void *arg,
+                           fr_offload_cleanup_fn cleanup);
+
+/* External wakeup suspension (used by per-server accept threads).
+ * drop_fn runs outside scheduler locks on take (taken=1) or teardown/cancel
+ * (taken=0; delivered=1 if value had already arrived before teardown). */
+typedef void (*fr_coro_ext_drop_fn)(void *arg, int taken, int delivered, int64_t value);
+uint64_t fr_coro_ext_begin(fr_coro_t *coro, fr_coro_ext_drop_fn drop_fn, void *drop_arg);
+int fr_coro_ext_complete(int64_t proc_handle, fr_coro_t *coro, uint64_t ticket, int64_t value);
+int fr_coro_ext_poll(fr_coro_t *coro, int64_t *out, int *waiting_out);
 int fr_recv(fr_process_t *self, fr_msg_t *out);
 void fr_msg_free_payload(fr_msg_t *msg);
 

@@ -122,12 +122,18 @@ static void test_filter(void) {
 
 static _Atomic int timeout_result;
 
+static void advance_clock_to_25(void *unused);
+
 static fr_coro_status_t wait_timeout_only(fr_coro_t *c, void *unused) {
     (void)unused;
     fr_msg_t msg = {0};
     atomic_fetch_add(&attempts, 1);
     int result = fr_coro_recv_tag(c, 9, 25, &msg);
-    if (!result) return FR_CORO_WAITING_RECV;
+    if (!result) {
+        /* Publish the clock step only after the receive has captured its deadline. */
+        CHECK(fr_sched_pool_submit(fr_scheduler_global(), advance_clock_to_25, NULL) == 0);
+        return FR_CORO_WAITING_RECV;
+    }
     atomic_store(&timeout_result, result);
     CHECK(msg.tag == 0);
     return FR_CORO_DONE;
@@ -150,7 +156,6 @@ static void test_timeout_without_message(void) {
         fr_scheduler_set_clock(sched, clock_ms);
         fr_scheduler_add_process(sched, proc);
         CHECK(fr_coro_spawn(proc, wait_timeout_only, NULL, 0));
-        CHECK(fr_sched_pool_submit(sched, advance_clock_to_25, NULL) == 0);
         fr_scheduler_run(sched);
         CHECK(atomic_load(&timeout_result) == -1);
         CHECK(atomic_load(&attempts) >= 1);

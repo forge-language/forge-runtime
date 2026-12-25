@@ -29,6 +29,45 @@ static char *fr_strdup(const char *s) {
 }
 
 #define MAILBOX_CAP 256
+#define FR_OFFLOAD_THREADS 16
+#define FR_OFFLOAD_QUEUE_CAP 256
+
+enum { OFFLOAD_QUEUED = 0, OFFLOAD_RUNNING, OFFLOAD_DONE };
+typedef struct fr_offload_job {
+    fr_offload_fn fn;
+    void *arg;
+    fr_offload_cleanup_fn cleanup;
+    fr_coro_t *coro;
+    int state;
+    struct fr_offload_job *cleanup_next;
+} fr_offload_job_t;
+
+typedef struct {
+    fr_thread_t *threads[FR_OFFLOAD_THREADS];
+    int thread_count;
+    int stopping;
+    fr_cond_t *work_cond;
+    fr_offload_job_t *ring[FR_OFFLOAD_QUEUE_CAP];
+    size_t head;
+    size_t count;
+    size_t reserved;
+    fr_coro_t *wait_head;
+    fr_coro_t *wait_tail;
+} fr_offload_pool_t;
+
+enum { POOL_JOB_QUEUED = 0, POOL_JOB_RUNNING, POOL_JOB_DONE, POOL_JOB_DISCARDED };
+typedef struct fr_pool_job {
+    int64_t handle;
+    fr_scheduler_t *sched;
+    fr_sched_native_fn1_t fn;
+    int64_t arg;
+    int64_t result;
+    int state;
+    int joined;
+    int queued_in_ring;
+    struct fr_pool_job *prev;
+    struct fr_pool_job *next;
+} fr_pool_job_t;
 
 typedef struct {
     int tag;
@@ -47,6 +86,9 @@ struct fr_coro {
     bool counted_active;
     bool counted_io;
     bool await_ready;
+    bool offload_ready;
+    bool offload_waiting_space;
+    bool offload_reserved;
     fr_coro_status_t status;
     int step;
     int id;
@@ -56,6 +98,13 @@ struct fr_coro {
     bool timer_armed;
     int64_t deadline;
     fr_coro_t *timer_next;
+    fr_coro_t *offload_wait_next;
+    fr_offload_job_t *offload_job;
+    uint64_t ext_ticket;
+    bool ext_ready;
+    int64_t ext_value;
+    fr_coro_ext_drop_fn ext_drop;
+    void *ext_drop_arg;
     fr_process_t *proc;
     struct fr_coro *next;
     fr_arena_t *arena;
@@ -118,6 +167,10 @@ struct fr_scheduler {
     fr_mutex_t *lock;
     fr_cond_t *idle_cond;
     fr_cond_t *state_cond;
+    fr_offload_pool_t *offload;
+    fr_pool_job_t *pool_jobs;
+    fr_cond_t *pool_job_cond;
+    uint64_t next_ext_ticket;
 };
 
 static _Thread_local fr_coro_t *tls_current_coro = NULL;
@@ -219,6 +272,32 @@ static void cancel_timer(fr_scheduler_t *sched, fr_coro_t *c) {
     if (*link) *link = c->timer_next;
     c->timer_next = NULL;
     c->timer_armed = false;
+}
+
+static void arm_timer_locked(fr_scheduler_t *sched, fr_coro_t *coro) {
+    assert(!coro->timer_armed);
+    fr_coro_t **link = &sched->timers;
+    while (*link && (*link)->deadline < coro->deadline)
+        link = &(*link)->timer_next;
+    coro->timer_next = *link;
+    *link = coro;
+    coro->timer_armed = true;
+    fr_cond_signal(sched->state_cond);
+}
+
+int fr_coro_sleep_ms(fr_coro_t *c, int64_t ms) {
+    if (!c || !c->proc) return 1;
+    if (!c->timed && ms <= 0) return 1;
+    int64_t now = now_ms(c->proc->sched);
+    if (!c->timed) {
+        c->timed = true;
+        c->deadline = ms > INT64_MAX - now ? INT64_MAX : now + ms;
+    }
+    if (now >= c->deadline) {
+        c->timed = false;
+        return 1;
+    }
+    return 0;
 }
 
 int fr_coro_recv_tag(fr_coro_t *c, int tag, int64_t timeout_ms, fr_msg_t *out) {
@@ -384,19 +463,418 @@ static void check_suspend(void) {
 
 int fr_process_failed(fr_process_t *proc) { return proc->failed; }
 
+static void offload_wake_waiter_locked(fr_scheduler_t *sched, fr_offload_pool_t *pool) {
+    if (!pool || pool->stopping || !pool->wait_head) return;
+    if (pool->count + pool->reserved >= FR_OFFLOAD_QUEUE_CAP) return;
+    fr_coro_t *w = pool->wait_head;
+    pool->wait_head = w->offload_wait_next;
+    if (!pool->wait_head) pool->wait_tail = NULL;
+    w->offload_wait_next = NULL;
+    w->offload_waiting_space = false;
+    w->offload_ready = true;
+    if (!w->executing && w->status == FR_CORO_WAITING_OFFLOAD) {
+        w->status = FR_CORO_RUNNING;
+        enqueue_coro_locked(sched, w);
+    }
+}
+
+static void offload_unlink_waiter_locked(fr_offload_pool_t *pool, fr_coro_t *c) {
+    if (!pool || !c->offload_waiting_space) return;
+    fr_coro_t *prev = NULL, *cur = pool->wait_head;
+    while (cur && cur != c) {
+        prev = cur;
+        cur = cur->offload_wait_next;
+    }
+    if (cur == c) {
+        if (prev) prev->offload_wait_next = c->offload_wait_next;
+        else pool->wait_head = c->offload_wait_next;
+        if (pool->wait_tail == c) pool->wait_tail = prev;
+    }
+    c->offload_wait_next = NULL;
+    c->offload_waiting_space = false;
+}
+
+typedef struct {
+    fr_coro_ext_drop_fn fn;
+    void *arg;
+    int delivered;
+    int64_t value;
+} ext_drop_record_t;
+
+static void coro_detach_waits_locked(fr_scheduler_t *sched, fr_coro_t *c,
+                                     fr_offload_job_t **done_jobs,
+                                     ext_drop_record_t *ext_out) {
+    cancel_timer(sched, c);
+    c->timed = false;
+    if (sched->offload) {
+        offload_unlink_waiter_locked(sched->offload, c);
+        if (c->offload_reserved) {
+            c->offload_reserved = false;
+            if (sched->offload->reserved > 0) sched->offload->reserved--;
+            offload_wake_waiter_locked(sched, sched->offload);
+        }
+    }
+    if (c->offload_job) {
+        fr_offload_job_t *job = c->offload_job;
+        c->offload_job = NULL;
+        c->offload_ready = false;
+        job->coro = NULL;
+        if (job->state == OFFLOAD_DONE && done_jobs) {
+            job->cleanup_next = *done_jobs;
+            *done_jobs = job;
+        }
+    }
+    if (ext_out) *ext_out = (ext_drop_record_t){0};
+    if (c->ext_ticket) {
+        if (ext_out && c->ext_drop) {
+            *ext_out = (ext_drop_record_t){
+                .fn = c->ext_drop,
+                .arg = c->ext_drop_arg,
+                .delivered = c->ext_ready ? 1 : 0,
+                .value = c->ext_value
+            };
+        }
+        c->ext_ticket = 0;
+        c->ext_ready = false;
+        c->ext_value = 0;
+        c->ext_drop = NULL;
+        c->ext_drop_arg = NULL;
+    }
+}
+
+static void free_offload_jobs(fr_offload_job_t *list) {
+    while (list) {
+        fr_offload_job_t *next = list->cleanup_next;
+        if (list->cleanup) list->cleanup(list->arg);
+        free(list);
+        list = next;
+    }
+}
+
+static void *offload_worker(void *arg) {
+    fr_scheduler_t *sched = (fr_scheduler_t *)arg;
+    fr_offload_pool_t *pool = sched->offload;
+    fr_arena_t *worker_arena = NULL;
+    for (;;) {
+        fr_mutex_lock(sched->lock);
+        while (!pool->stopping && pool->count == 0)
+            fr_cond_wait(pool->work_cond, sched->lock);
+        if (pool->stopping) {
+            fr_mutex_unlock(sched->lock);
+            break;
+        }
+        fr_offload_job_t *job = pool->ring[pool->head];
+        pool->ring[pool->head] = NULL;
+        pool->head = (pool->head + 1) % FR_OFFLOAD_QUEUE_CAP;
+        pool->count--;
+        offload_wake_waiter_locked(sched, pool);
+        if (!job->coro) {
+            fr_mutex_unlock(sched->lock);
+            if (job->cleanup) job->cleanup(job->arg);
+            free(job);
+            continue;
+        }
+        job->state = OFFLOAD_RUNNING;
+        fr_mutex_unlock(sched->lock);
+
+        fr_arena_bind_handler(&worker_arena);
+        job->fn(job->arg);
+        fr_arena_bind_handler(NULL);
+        fr_arena_reset(worker_arena);
+
+        fr_mutex_lock(sched->lock);
+        if (!job->coro || pool->stopping) {
+            if (job->coro) {
+                job->coro->offload_job = NULL;
+                job->coro = NULL;
+            }
+            fr_mutex_unlock(sched->lock);
+            if (job->cleanup) job->cleanup(job->arg);
+            free(job);
+            continue;
+        }
+        job->state = OFFLOAD_DONE;
+        fr_coro_t *coro = job->coro;
+        coro->offload_ready = true;
+        if (!coro->executing && coro->status == FR_CORO_WAITING_OFFLOAD) {
+            coro->status = FR_CORO_RUNNING;
+            enqueue_coro_locked(sched, coro);
+        }
+        fr_mutex_unlock(sched->lock);
+    }
+    fr_arena_destroy(worker_arena);
+#ifdef FR_MINGW_HANDLER_TLS
+    fr_arena_retire_handler();
+#endif
+    return NULL;
+}
+
+static fr_offload_pool_t *offload_pool_ensure_locked(fr_scheduler_t *sched) {
+    if (sched->offload) return sched->offload;
+    fr_offload_pool_t *pool = (fr_offload_pool_t *)calloc(1, sizeof(*pool));
+    if (!pool) return NULL;
+    pool->work_cond = fr_cond_create();
+    if (!pool->work_cond) {
+        free(pool);
+        return NULL;
+    }
+    sched->offload = pool;
+    for (int i = 0; i < FR_OFFLOAD_THREADS; i++) {
+        if (fr_thread_start(&pool->threads[pool->thread_count], offload_worker, sched) == 0)
+            pool->thread_count++;
+    }
+    if (pool->thread_count == 0) {
+        sched->offload = NULL;
+        fr_cond_destroy(pool->work_cond);
+        free(pool);
+        return NULL;
+    }
+    return pool;
+}
+
+static void offload_pool_destroy(fr_scheduler_t *sched) {
+    fr_offload_pool_t *pool = sched->offload;
+    if (!pool) return;
+    fr_offload_job_t *discarded = NULL;
+    fr_mutex_lock(sched->lock);
+    pool->stopping = 1;
+    while (pool->count > 0) {
+        fr_offload_job_t *job = pool->ring[pool->head];
+        pool->ring[pool->head] = NULL;
+        pool->head = (pool->head + 1) % FR_OFFLOAD_QUEUE_CAP;
+        pool->count--;
+        if (job) {
+            if (job->coro) {
+                job->coro->offload_job = NULL;
+                job->coro = NULL;
+            }
+            job->cleanup_next = discarded;
+            discarded = job;
+        }
+    }
+    while (pool->wait_head) {
+        fr_coro_t *w = pool->wait_head;
+        pool->wait_head = w->offload_wait_next;
+        w->offload_wait_next = NULL;
+        w->offload_waiting_space = false;
+    }
+    pool->wait_tail = NULL;
+    pool->reserved = 0;
+    fr_cond_broadcast(pool->work_cond);
+    fr_mutex_unlock(sched->lock);
+    for (int i = 0; i < pool->thread_count; i++) {
+        if (pool->threads[i]) fr_thread_join(pool->threads[i]);
+    }
+    free_offload_jobs(discarded);
+    fr_cond_destroy(pool->work_cond);
+    free(pool);
+    sched->offload = NULL;
+}
+
+int fr_coro_offload_poll(fr_coro_t *coro, void **arg_out, int *pending_out) {
+    if (arg_out) *arg_out = NULL;
+    if (pending_out) *pending_out = 0;
+    if (!coro || !coro->proc || !coro->proc->sched) return 0;
+    fr_scheduler_t *sched = coro->proc->sched;
+    fr_mutex_lock(sched->lock);
+    fr_offload_job_t *job = coro->offload_job;
+    if (job && job->state == OFFLOAD_DONE) {
+        coro->offload_job = NULL;
+        coro->offload_ready = false;
+        job->coro = NULL;
+        fr_mutex_unlock(sched->lock);
+        if (arg_out) *arg_out = job->arg;
+        free(job);
+        return 1;
+    }
+    if (job) {
+        if (pending_out) *pending_out = 1;
+    } else {
+        coro->offload_ready = false;
+    }
+    fr_mutex_unlock(sched->lock);
+    return 0;
+}
+
+int fr_coro_offload_reserve(fr_coro_t *coro) {
+    if (!coro || !coro->proc || !coro->proc->sched) return -1;
+    fr_scheduler_t *sched = coro->proc->sched;
+    fr_mutex_lock(sched->lock);
+    if (!sched->running || coro->proc->failed) {
+        fr_mutex_unlock(sched->lock);
+        return -1;
+    }
+    fr_offload_pool_t *pool = offload_pool_ensure_locked(sched);
+    if (!pool || pool->stopping) {
+        fr_mutex_unlock(sched->lock);
+        return -1;
+    }
+    if (coro->offload_reserved) {
+        fr_mutex_unlock(sched->lock);
+        return 1;
+    }
+    if (pool->count + pool->reserved < FR_OFFLOAD_QUEUE_CAP) {
+        pool->reserved++;
+        coro->offload_reserved = true;
+        fr_mutex_unlock(sched->lock);
+        return 1;
+    }
+    if (!coro->offload_waiting_space) {
+        coro->offload_wait_next = NULL;
+        if (pool->wait_tail) pool->wait_tail->offload_wait_next = coro;
+        else pool->wait_head = coro;
+        pool->wait_tail = coro;
+        coro->offload_waiting_space = true;
+        coro->offload_ready = false;
+    }
+    fr_mutex_unlock(sched->lock);
+    return 0;
+}
+
+void fr_coro_offload_cancel_reserve(fr_coro_t *coro) {
+    if (!coro || !coro->proc || !coro->proc->sched) return;
+    fr_scheduler_t *sched = coro->proc->sched;
+    fr_mutex_lock(sched->lock);
+    if (coro->offload_reserved && sched->offload) {
+        coro->offload_reserved = false;
+        if (sched->offload->reserved > 0) sched->offload->reserved--;
+        offload_wake_waiter_locked(sched, sched->offload);
+    }
+    fr_mutex_unlock(sched->lock);
+}
+
+int fr_coro_offload_submit(fr_coro_t *coro, fr_offload_fn fn, void *arg,
+                           fr_offload_cleanup_fn cleanup) {
+    if (!coro || !coro->proc || !coro->proc->sched || !fn) {
+        fr_coro_offload_cancel_reserve(coro);
+        return -1;
+    }
+    fr_offload_job_t *job = (fr_offload_job_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        fr_coro_offload_cancel_reserve(coro);
+        return -1;
+    }
+    job->fn = fn;
+    job->arg = arg;
+    job->cleanup = cleanup;
+    job->coro = coro;
+    job->state = OFFLOAD_QUEUED;
+    fr_scheduler_t *sched = coro->proc->sched;
+    fr_mutex_lock(sched->lock);
+    fr_offload_pool_t *pool = sched->offload;
+    if (!pool || pool->stopping || !sched->running || coro->proc->failed ||
+        !coro->offload_reserved || pool->count >= FR_OFFLOAD_QUEUE_CAP) {
+        if (coro->offload_reserved && pool) {
+            coro->offload_reserved = false;
+            if (pool->reserved > 0) pool->reserved--;
+            offload_wake_waiter_locked(sched, pool);
+        }
+        fr_mutex_unlock(sched->lock);
+        free(job);
+        return -1;
+    }
+    coro->offload_reserved = false;
+    pool->reserved--;
+    size_t tail = (pool->head + pool->count) % FR_OFFLOAD_QUEUE_CAP;
+    pool->ring[tail] = job;
+    pool->count++;
+    coro->offload_job = job;
+    coro->offload_ready = false;
+    fr_cond_signal(pool->work_cond);
+    fr_mutex_unlock(sched->lock);
+    return 0;
+}
+
+uint64_t fr_coro_ext_begin(fr_coro_t *coro, fr_coro_ext_drop_fn drop_fn, void *drop_arg) {
+    if (!coro || !coro->proc || !coro->proc->sched) return 0;
+    fr_scheduler_t *sched = coro->proc->sched;
+    fr_mutex_lock(sched->lock);
+    if (!sched->running || coro->proc->failed) {
+        fr_mutex_unlock(sched->lock);
+        return 0;
+    }
+    uint64_t ticket = ++sched->next_ext_ticket;
+    if (!ticket) ticket = ++sched->next_ext_ticket;
+    coro->ext_ticket = ticket;
+    coro->ext_ready = false;
+    coro->ext_value = 0;
+    coro->ext_drop = drop_fn;
+    coro->ext_drop_arg = drop_arg;
+    fr_mutex_unlock(sched->lock);
+    return ticket;
+}
+
+int fr_coro_ext_complete(int64_t proc_handle, fr_coro_t *coro, uint64_t ticket, int64_t value) {
+    if (!coro || !ticket) return 0;
+    fr_process_t *proc = fr_process_pin(proc_handle);
+    if (!proc) return 0;
+    fr_scheduler_t *sched = fr_process_scheduler(proc);
+    if (!sched) {
+        fr_process_unpin(proc_handle);
+        return 0;
+    }
+    int delivered = 0;
+    fr_mutex_lock(sched->lock);
+    if (sched->running && !proc->failed && coro->proc == proc &&
+        coro->ext_ticket == ticket && !coro->ext_ready) {
+        coro->ext_value = value;
+        coro->ext_ready = true;
+        delivered = 1;
+        if (!coro->executing && coro->status == FR_CORO_WAITING_EXT) {
+            coro->status = FR_CORO_RUNNING;
+            enqueue_coro_locked(sched, coro);
+        }
+    }
+    fr_mutex_unlock(sched->lock);
+    fr_process_unpin(proc_handle);
+    return delivered;
+}
+
+int fr_coro_ext_poll(fr_coro_t *coro, int64_t *out, int *waiting_out) {
+    if (waiting_out) *waiting_out = 0;
+    if (!coro || !coro->proc || !coro->proc->sched) return 0;
+    fr_scheduler_t *sched = coro->proc->sched;
+    fr_mutex_lock(sched->lock);
+    if (coro->ext_ticket && coro->ext_ready) {
+        int64_t value = coro->ext_value;
+        fr_coro_ext_drop_fn drop_fn = coro->ext_drop;
+        void *drop_arg = coro->ext_drop_arg;
+        coro->ext_ticket = 0;
+        coro->ext_ready = false;
+        coro->ext_value = 0;
+        coro->ext_drop = NULL;
+        coro->ext_drop_arg = NULL;
+        fr_mutex_unlock(sched->lock);
+        if (drop_fn) drop_fn(drop_arg, 1, 1, value);
+        if (out) *out = value;
+        return 1;
+    }
+    if (coro->ext_ticket && waiting_out) *waiting_out = 1;
+    fr_mutex_unlock(sched->lock);
+    return 0;
+}
+
 static void fail_process(fr_process_t *proc) {
     fr_scheduler_t *sched = fr_process_scheduler(proc);
-    if (sched) fr_mutex_lock(sched->lock);
+    if (!sched) { proc->failed = 1; return; }
+    fr_offload_job_t *done_jobs = NULL;
+    fr_mutex_lock(sched->lock);
     proc->failed = 1;
-    if (!sched) return;
     for (fr_coro_t *c = proc->coros; c; c = c->next) {
         if (c->executing || c->on_queue) continue;
-        cancel_timer(sched, c);
+        ext_drop_record_t ext = {0};
+        coro_detach_waits_locked(sched, c, &done_jobs, &ext);
         c->status = FR_CORO_ERROR;
         refresh_coro_counts_locked(sched, c);
+        if (ext.fn) {
+            fr_mutex_unlock(sched->lock);
+            ext.fn(ext.arg, 0, ext.delivered, ext.value);
+            fr_mutex_lock(sched->lock);
+        }
     }
     notify_completion_locked(sched);
     fr_mutex_unlock(sched->lock);
+    free_offload_jobs(done_jobs);
 }
 
 static fr_coro_status_t run_execution(fr_process_t *proc, fr_coro_t *coro,
@@ -543,33 +1021,38 @@ static void *worker_main(void *arg) {
             tls_current_coro = NULL;
             fr_mutex_lock(sched->lock);
             coro->executing = 0;
+            fr_offload_job_t *done_jobs = NULL;
+            ext_drop_record_t ext_drop = {0};
             if (coro->proc->failed) status = FR_CORO_ERROR;
             if (status == FR_CORO_WAITING_IO && coro->await_ready)
                 status = FR_CORO_RUNNING;
+            if (status == FR_CORO_WAITING_OFFLOAD && coro->offload_ready)
+                status = FR_CORO_RUNNING;
+            if (status == FR_CORO_WAITING_EXT && coro->ext_ready)
+                status = FR_CORO_RUNNING;
+            if (status == FR_CORO_WAITING_SLEEP) {
+                if (now_ms(sched) >= coro->deadline) status = FR_CORO_RUNNING;
+                else arm_timer_locked(sched, coro);
+            }
             if (status == FR_CORO_WAITING_RECV) {
                 fr_mutex_lock(coro->proc->lock);
                 if (mailbox_find(coro->proc, coro->recv_tag) < coro->proc->mailbox_count) {
                     status = FR_CORO_RUNNING;
                 } else {
                     coro->proc->has_recv_waiters = 1;
-                    if (coro->timed) {
-                        assert(!coro->timer_armed);
-                        fr_coro_t **link = &sched->timers;
-                        while (*link && (*link)->deadline < coro->deadline)
-                            link = &(*link)->timer_next;
-                        coro->timer_next = *link;
-                        *link = coro;
-                        coro->timer_armed = true;
-                        fr_cond_signal(sched->state_cond);
-                    }
+                    if (coro->timed) arm_timer_locked(sched, coro);
                 }
                 fr_mutex_unlock(coro->proc->lock);
             }
+            if (status == FR_CORO_ERROR || status == FR_CORO_DONE)
+                coro_detach_waits_locked(sched, coro, &done_jobs, &ext_drop);
             coro->status = status;
             refresh_coro_counts_locked(sched, coro);
             enqueue_coro_locked(sched, coro);
             notify_completion_locked(sched);
             fr_mutex_unlock(sched->lock);
+            if (ext_drop.fn) ext_drop.fn(ext_drop.arg, 0, ext_drop.delivered, ext_drop.value);
+            free_offload_jobs(done_jobs);
             continue;
         }
 
@@ -639,7 +1122,19 @@ static void discard_native(fr_native_fn fn, void *arg);
 void fr_scheduler_destroy(fr_scheduler_t *sched) {
     if (!sched) return;
     fr_scheduler_stop(sched);
+    offload_pool_destroy(sched);
     sched->timers = NULL;
+    for (fr_process_t *p = sched->processes; p; p = p->next) {
+        for (fr_coro_t *c = p->coros; c; c = c->next) {
+            fr_offload_job_t *done_jobs = NULL;
+            ext_drop_record_t ext_drop = {0};
+            fr_mutex_lock(sched->lock);
+            coro_detach_waits_locked(sched, c, &done_jobs, &ext_drop);
+            fr_mutex_unlock(sched->lock);
+            if (ext_drop.fn) ext_drop.fn(ext_drop.arg, 0, ext_drop.delivered, ext_drop.value);
+            free_offload_jobs(done_jobs);
+        }
+    }
     if (sched->worker_queues) {
         for (int i = 0; i < sched->worker_count; i++) {
             fr_run_queue_destroy(&sched->worker_queues[i]);
@@ -649,6 +1144,15 @@ void fr_scheduler_destroy(fr_scheduler_t *sched) {
         for (int i = 0; i < sched->worker_count; i++) {
             fr_native_queue_destroy_with_cleanup(&sched->native_queues[i], discard_native);
         }
+    }
+    while (sched->pool_jobs) {
+        fr_pool_job_t *job = sched->pool_jobs;
+        sched->pool_jobs = job->next;
+        if (sched->pool_jobs) sched->pool_jobs->prev = NULL;
+        job->prev = job->next = NULL;
+        job->sched = NULL;
+        if (job->state == POOL_JOB_QUEUED) job->state = POOL_JOB_DISCARDED;
+        fr_handle_retire_deferred(job->handle);
     }
     /* Workers are joined, so nothing runs a queued coroutine. Drop every
      * attachment reference first; each destroy then waits only for senders. */
@@ -661,6 +1165,7 @@ void fr_scheduler_destroy(fr_scheduler_t *sched) {
         p = next;
     }
     fr_event_loop_destroy(sched->event_loop);
+    fr_cond_destroy(sched->pool_job_cond);
     fr_mutex_destroy(sched->lock);
     fr_cond_destroy(sched->idle_cond);
     fr_cond_destroy(sched->state_cond);
@@ -773,12 +1278,48 @@ typedef struct {
     fr_cond_t *done;
 } sched_indexed_ctx_t;
 
+static int64_t run_isolated_1(fr_sched_native_fn1_t fn, int64_t arg) {
+    fr_coro_t *saved_coro = tls_current_coro;
+    int *saved_red = tls_reductions_remaining;
+    execution_t *saved_exec = execution;
+    fr_arena_t *job_arena = NULL;
+    tls_current_coro = NULL;
+    tls_reductions_remaining = NULL;
+    execution = NULL;
+    fr_arena_t **saved_handler = fr_arena_swap_handler(&job_arena);
+    int64_t result = fn(arg);
+    fr_arena_bind_handler(saved_handler);
+    fr_arena_destroy(job_arena);
+    execution = saved_exec;
+    tls_reductions_remaining = saved_red;
+    tls_current_coro = saved_coro;
+    return result;
+}
+
+static int64_t run_isolated_2(fr_sched_native_fn2_t fn, int64_t id, int64_t total) {
+    fr_coro_t *saved_coro = tls_current_coro;
+    int *saved_red = tls_reductions_remaining;
+    execution_t *saved_exec = execution;
+    fr_arena_t *job_arena = NULL;
+    tls_current_coro = NULL;
+    tls_reductions_remaining = NULL;
+    execution = NULL;
+    fr_arena_t **saved_handler = fr_arena_swap_handler(&job_arena);
+    int64_t result = fn(id, total);
+    fr_arena_bind_handler(saved_handler);
+    fr_arena_destroy(job_arena);
+    execution = saved_exec;
+    tls_reductions_remaining = saved_red;
+    tls_current_coro = saved_coro;
+    return result;
+}
+
 static void sched_native_trampoline1(void *p) {
     sched_native_arg1_t *ctx = (sched_native_arg1_t *)p;
     fr_sched_native_fn1_t fn = ctx->fn;
     int64_t arg = ctx->arg;
     free(ctx);
-    fn(arg);
+    (void)run_isolated_1(fn, arg);
 }
 
 static void finish_indexed(sched_indexed_ctx_t *ctx) {
@@ -791,8 +1332,43 @@ static void finish_indexed(sched_indexed_ctx_t *ctx) {
 
 static void sched_native_trampoline2(void *p) {
     sched_indexed_ctx_t *ctx = (sched_indexed_ctx_t *)p;
-    ctx->fn(ctx->id, ctx->total);
+    (void)run_isolated_2(ctx->fn, ctx->id, ctx->total);
     finish_indexed(ctx);
+}
+
+static void pool_job_free(void *ptr) {
+    free(ptr);
+}
+
+static void pool_job_unlink_locked(fr_scheduler_t *sched, fr_pool_job_t *job) {
+    if (job->prev) job->prev->next = job->next;
+    else if (sched->pool_jobs == job) sched->pool_jobs = job->next;
+    if (job->next) job->next->prev = job->prev;
+    job->prev = job->next = NULL;
+}
+
+static void sched_pool_job_trampoline(void *p) {
+    fr_pool_job_t *job = (fr_pool_job_t *)p;
+    int64_t handle = job->handle;
+    fr_scheduler_t *sched = job->sched;
+    fr_mutex_lock(sched->lock);
+    job->queued_in_ring = 0;
+    if (job->state != POOL_JOB_QUEUED) {
+        fr_mutex_unlock(sched->lock);
+        fr_handle_release(handle);
+        return;
+    }
+    job->state = POOL_JOB_RUNNING;
+    fr_mutex_unlock(sched->lock);
+
+    int64_t res = run_isolated_1(job->fn, job->arg);
+
+    fr_mutex_lock(sched->lock);
+    job->result = res;
+    job->state = POOL_JOB_DONE;
+    if (sched->pool_job_cond) fr_cond_broadcast(sched->pool_job_cond);
+    fr_mutex_unlock(sched->lock);
+    fr_handle_release(handle);
 }
 
 /* Only the runtime's private wrappers own their arguments. Public submit's
@@ -800,6 +1376,12 @@ static void sched_native_trampoline2(void *p) {
 static void discard_native(fr_native_fn fn, void *arg) {
     if (fn == sched_native_trampoline1) free(arg);
     else if (fn == sched_native_trampoline2) finish_indexed(arg);
+    else if (fn == sched_pool_job_trampoline) {
+        fr_pool_job_t *job = (fr_pool_job_t *)arg;
+        job->queued_in_ring = 0;
+        if (job->state == POOL_JOB_QUEUED) job->state = POOL_JOB_DISCARDED;
+        fr_handle_release(job->handle);
+    }
 }
 
 int64_t fr_sched_pool_spawn(fr_sched_native_fn1_t fn, int64_t arg) {
@@ -813,6 +1395,108 @@ int64_t fr_sched_pool_spawn(fr_sched_native_fn1_t fn, int64_t arg) {
     return 0;
 }
 
+int64_t fr_sched_pool_spawn_handle(fr_sched_native_fn1_t fn, int64_t arg) {
+    fr_scheduler_t *sched = g_global_sched;
+    if (!sched || !sched->running || !fn) return -1;
+    fr_pool_job_t *job = (fr_pool_job_t *)calloc(1, sizeof(*job));
+    if (!job) return -1;
+    int64_t h = fr_handle_new(FR_HANDLE_POOL_JOB, job, pool_job_free);
+    if (!h) { free(job); return -1; }
+    job->handle = h;
+    job->sched = sched;
+    job->fn = fn;
+    job->arg = arg;
+    job->state = POOL_JOB_QUEUED;
+    job->queued_in_ring = 1;
+    if (!fr_handle_acquire(h, FR_HANDLE_POOL_JOB)) {
+        fr_handle_retire_deferred(h);
+        return -1;
+    }
+    fr_mutex_lock(sched->lock);
+    if (!sched->running) {
+        fr_mutex_unlock(sched->lock);
+        fr_handle_release(h);
+        fr_handle_retire_deferred(h);
+        return -1;
+    }
+    if (!sched->pool_job_cond) {
+        sched->pool_job_cond = fr_cond_create();
+        if (!sched->pool_job_cond) {
+            fr_mutex_unlock(sched->lock);
+            fr_handle_release(h);
+            fr_handle_retire_deferred(h);
+            return -1;
+        }
+    }
+    int q = (int)(sched->next_queue++ % (unsigned)sched->worker_count);
+    if (!fr_native_queue_try_push_owned(&sched->native_queues[q], sched_pool_job_trampoline, job)) {
+        fr_mutex_unlock(sched->lock);
+        fr_handle_release(h);
+        fr_handle_retire_deferred(h);
+        return -1;
+    }
+    sched->native_pending++;
+    sched->runnable++;
+    job->next = sched->pool_jobs;
+    if (sched->pool_jobs) sched->pool_jobs->prev = job;
+    sched->pool_jobs = job;
+    fr_cond_signal(sched->idle_cond);
+    fr_mutex_unlock(sched->lock);
+    return h;
+}
+
+int fr_sched_pool_join(int64_t handle, int64_t *result_out) {
+    fr_pool_job_t *job = (fr_pool_job_t *)fr_handle_pin(handle, FR_HANDLE_POOL_JOB);
+    if (!job) return 0;
+    fr_scheduler_t *sched = job->sched;
+    if (!sched) {
+        fr_handle_unpin(handle);
+        return 0;
+    }
+    fr_mutex_lock(sched->lock);
+    if (job->joined) {
+        fr_mutex_unlock(sched->lock);
+        fr_handle_unpin(handle);
+        return 0;
+    }
+    job->joined = 1;
+    pool_job_unlink_locked(sched, job);
+    if (job->state == POOL_JOB_QUEUED && tls_worker_scheduler == sched) {
+        job->state = POOL_JOB_RUNNING;
+        fr_mutex_unlock(sched->lock);
+        int64_t res = run_isolated_1(job->fn, job->arg);
+        fr_mutex_lock(sched->lock);
+        job->result = res;
+        job->state = POOL_JOB_DONE;
+        fr_mutex_unlock(sched->lock);
+        fr_handle_retire_deferred(handle);
+        fr_handle_unpin(handle);
+        if (result_out) *result_out = res;
+        return 1;
+    }
+    while (job->state == POOL_JOB_QUEUED || job->state == POOL_JOB_RUNNING)
+        fr_cond_wait(sched->pool_job_cond, sched->lock);
+    int ok = job->state == POOL_JOB_DONE;
+    int64_t res = job->result;
+    fr_mutex_unlock(sched->lock);
+    fr_handle_retire_deferred(handle);
+    fr_handle_unpin(handle);
+    if (ok && result_out) *result_out = res;
+    return ok;
+}
+
+void fr_sched_pool_join_all(void) {
+    fr_scheduler_t *sched = g_global_sched;
+    if (!sched) return;
+    for (;;) {
+        fr_mutex_lock(sched->lock);
+        int64_t h = sched->pool_jobs ? sched->pool_jobs->handle : 0;
+        fr_mutex_unlock(sched->lock);
+        if (!h) break;
+        (void)fr_sched_pool_join(h, NULL);
+    }
+}
+
 void fr_sched_pool_spawn_indexed(fr_sched_native_fn2_t fn, int64_t count) {
     fr_scheduler_t *sched = g_global_sched;
     if (!sched || !sched->running || !fn || count <= 0) return;
@@ -824,10 +1508,7 @@ void fr_sched_pool_spawn_indexed(fr_sched_native_fn2_t fn, int64_t count) {
      * batches synchronous and inline; callers outside the pool retain the
      * parallel path below. No extra threads or ownership changes are needed. */
     if (tls_worker_scheduler == sched) {
-        execution_t *previous = execution;
-        execution = NULL;
-        for (int64_t i = 0; i < count; i++) fn(i, count);
-        execution = previous;
+        for (int64_t i = 0; i < count; i++) (void)run_isolated_2(fn, i, count);
         return;
     }
 
