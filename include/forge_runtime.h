@@ -141,6 +141,12 @@ typedef void (*fr_message_handler_fn)(fr_process_t *proc, const fr_msg_t *messag
  * also expires on return. The runtime frees the transferred payload exactly once.
  * Callbacks may spawn and send, including to themselves. */
 void fr_process_set_message_handler(fr_process_t *proc, fr_message_handler_fn handler);
+/* Consumes the flat heap payload even on failure. Called in an actor execution.
+ * The immutable argument snapshot belongs to the instance across restarts. */
+int64_t fr_process_spawn(const char *name, fr_init_fn init, fr_message_handler_fn handler,
+                         void *args, size_t args_size);
+const void *fr_process_args(fr_process_t *proc);
+void fr_process_stop_handle(int64_t handle);
 
 /* A non-NULL return consumes heap-allocated init_state: positive-sized state
  * is retained until process destruction, and zero-sized input is freed

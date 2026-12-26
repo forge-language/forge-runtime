@@ -134,6 +134,10 @@ struct fr_process {
     fr_process_t *supervisor; /* The first supervisor that registered this child. */
     fr_init_fn init;
     int restartable;
+    void *args;
+    size_t args_size;
+    int dynamic, ended, detached;
+    size_t live, walkers;
     /* The fields down to restart_next are protected by the scheduler lock. */
     size_t active; /* Queued or executing coroutines, plus running handlers and initializers. */
     int initializing; /* A restart holds back messages until the initializer returns. */
@@ -157,7 +161,8 @@ struct fr_process {
 };
 
 struct fr_scheduler {
-    fr_process_t *processes;
+    fr_process_t *processes, *retired_processes;
+    int stopped;
     int worker_count;
     atomic_int running;
     atomic_int workers_started;
@@ -349,8 +354,8 @@ static void refresh_coro_counts_locked(fr_scheduler_t *sched, fr_coro_t *coro) {
     int io = coro->status == FR_CORO_WAITING_IO &&
         coro->await_fd >= 0 && !coro->await_ready;
     if (active != coro->counted_active) {
-        if (active) sched->active_coros++;
-        else sched->active_coros--;
+        if (active) { sched->active_coros++; coro->proc->live++; }
+        else { sched->active_coros--; coro->proc->live--; }
         coro->counted_active = active;
     }
     if (io != coro->counted_io) {
@@ -457,13 +462,13 @@ typedef struct {
 static _Thread_local execution_t *execution;
 
 void fr_cleanup_push(fr_cleanup_t *entry, void (*release)(int64_t), int64_t token) {
-    if (!execution || !execution->supervised) return;
+    if (!execution) return;
     *entry = (fr_cleanup_t){execution->cleanup, release, token};
     execution->cleanup = entry;
 }
 
 void fr_cleanup_remove(fr_cleanup_t *entry) {
-    if (!execution || !execution->supervised) return;
+    if (!execution) return;
     fr_cleanup_t **link = &execution->cleanup;
     while (*link && *link != entry) link = &(*link)->previous;
     if (*link) *link = entry->previous;
@@ -499,7 +504,7 @@ _Noreturn void fr_trap(const char *message) {
 }
 
 void fr_stop_point(void) {
-    if (!execution || !execution->supervised || execution->unwinding || !execution->proc->failed) return;
+    if (!execution || execution->unwinding || !execution->proc->failed) return;
     execution->unwinding = 1;
     unwind_execution();
 }
@@ -996,15 +1001,52 @@ static fr_process_t *claim_failure(const execution_t *frame, const char *message
     return leader;
 }
 
+static void reap_locked(fr_scheduler_t *sched, fr_process_t *p) {
+    if (!p->dynamic || p->detached || p->active || p->live || p->handler_scheduled ||
+        p->initializing || p->restart_pending || p->restarting || p->restart_queued) return;
+    fr_process_t *sup = p->supervisor;
+    if (sup && (sup->walkers || sup->restarting || sup->restart_pending)) return;
+    if (p->on_message && !p->ended && !p->failed) return;
+    p->detached = p->ended = 1;
+    p->failed = 1;
+    fr_handle_retire_deferred(p->handle);
+    if (sup) {
+        size_t i = 0;
+        while (sup->children[i] != p) i++;
+        sup->child_count--;
+        memmove(sup->children + i, sup->children + i + 1,
+                (sup->child_count - i) * sizeof(*sup->children));
+    }
+    fr_process_t **link = &sched->processes;
+    while (*link != p) link = &(*link)->next;
+    *link = p->next;
+    if (sched->polls) {
+        p->next = sched->retired_processes;
+        sched->retired_processes = p;
+    } else fr_handle_release(p->handle);
+}
+
+/* Appends may relocate children while callbacks run. Hold indices stable by
+ * deferring removals, then collect backwards after the last traversal. */
+static void finish_walk_locked(fr_scheduler_t *sched, fr_process_t *leader) {
+    if (!leader->is_supervisor) {
+        reap_locked(sched, leader);
+        return;
+    }
+    if (--leader->walkers) return;
+    for (size_t i = leader->child_count; i; i--) reap_locked(sched, leader->children[i - 1]);
+}
+
 static void stop_parked(fr_process_t *leader) {
-    fr_process_t **members;
-    size_t count = restart_group(&leader, &members);
+    fr_scheduler_t *sched = fr_process_scheduler(leader);
+    if (!sched) return;
+    fr_mutex_lock(sched->lock);
+    if (leader->is_supervisor) leader->walkers++;
+    size_t count = leader->is_supervisor ? leader->child_count : 1;
     for (size_t i = 0; i < count; i++) {
-        fr_process_t *proc = members[i];
-        fr_scheduler_t *sched = fr_process_scheduler(proc);
-        if (!sched || !proc->failed) continue;
+        fr_process_t *proc = leader->is_supervisor ? leader->children[i] : leader;
+        if (!proc->failed) continue;
         fr_offload_job_t *done_jobs = NULL;
-        fr_mutex_lock(sched->lock);
         proc->active++; /* Keeps the list alive across the unlocked callbacks. */
         for (fr_coro_t *c = proc->coros; c; c = c->next) {
             if (c->executing || c->on_queue) continue;
@@ -1023,7 +1065,10 @@ static void stop_parked(fr_process_t *leader) {
         notify_completion_locked(sched);
         fr_mutex_unlock(sched->lock);
         free_offload_jobs(done_jobs);
+        fr_mutex_lock(sched->lock);
     }
+    finish_walk_locked(sched, leader);
+    fr_mutex_unlock(sched->lock);
 }
 
 static void free_coros(fr_coro_t *c) {
@@ -1052,7 +1097,13 @@ static int poll_events(fr_scheduler_t *sched, int timeout_ms) {
     fr_mutex_unlock(sched->lock);
     int ready = fr_event_loop_poll(sched->event_loop, timeout_ms);
     fr_mutex_lock(sched->lock);
-    sched->polls--;
+    if (!--sched->polls) {
+        while (sched->retired_processes) {
+            fr_process_t *p = sched->retired_processes;
+            sched->retired_processes = p->next;
+            fr_handle_release(p->handle);
+        }
+    }
     fr_coro_t *retired = take_retired_locked(sched);
     fr_mutex_unlock(sched->lock);
     free_coros(retired);
@@ -1199,6 +1250,7 @@ static void dispatch_handler_locked(fr_scheduler_t *sched, fr_arena_t **worker_a
     proc->handler_scheduled = 0;
     if (proc->mailbox_count) schedule_handler_locked(sched, proc);
     fr_mutex_unlock(proc->lock);
+    reap_locked(sched, proc);
     notify_completion_locked(sched);
 }
 
@@ -1213,7 +1265,8 @@ static void dispatch_restart_locked(fr_scheduler_t *sched) {
     leader->restart_pending = 0;
     leader->restarting = 1;
     fr_process_t *supervisor = leader->is_supervisor ? leader : leader->supervisor;
-    int allowed = !supervisor->failed;
+    int allowed = !supervisor->failed && !leader->ended;
+    if (leader->is_supervisor) leader->walkers++;
     fr_process_t *group = leader, **members;
     size_t count = restart_group(&group, &members);
     for (size_t i = 0; i < count; i++) {
@@ -1226,7 +1279,7 @@ static void dispatch_restart_locked(fr_scheduler_t *sched) {
         }
         proc->has_recv_waiters = 0;
         proc->initializing = 1;
-        if (allowed) proc->failed = 0;
+        if (allowed && !proc->ended) proc->failed = 0;
     }
     fr_coro_t *retired = take_retired_locked(sched);
     fr_mutex_unlock(sched->lock);
@@ -1236,7 +1289,9 @@ static void dispatch_restart_locked(fr_scheduler_t *sched) {
     else if (allowed)
         fprintf(stderr, "forge: supervisor '%s' restarted process '%s'\n", supervisor->name, leader->name);
     for (size_t i = 0; i < count; i++) {
-        fr_process_t *proc = members[i];
+        fr_mutex_lock(sched->lock);
+        fr_process_t *proc = leader->is_supervisor ? leader->children[i] : leader;
+        fr_mutex_unlock(sched->lock);
         if (!proc->restartable) continue;
         fr_arena_destroy(proc->init_arena);
         proc->init_arena = NULL;
@@ -1251,7 +1306,9 @@ static void dispatch_restart_locked(fr_scheduler_t *sched) {
     fr_mutex_lock(sched->lock);
     leader->restarting = 0;
     sched->restarts--;
-    for (size_t i = 0; i < count; i++) schedule_restart_locked(sched, members[i]);
+    for (size_t i = 0; i < count; i++)
+        schedule_restart_locked(sched, leader->is_supervisor ? leader->children[i] : leader);
+    finish_walk_locked(sched, leader);
     notify_completion_locked(sched);
 }
 
@@ -1316,9 +1373,7 @@ static void *worker_main(void *arg) {
             tls_reductions_remaining = &budget;
             while (budget-- > 0 && sched->running) {
                 if (coro->proc->failed) { status = FR_CORO_ERROR; break; }
-                status = sched->has_supervisor || coro->proc->supervised
-                    ? run_execution(coro->proc, coro, NULL, NULL)
-                    : coro->fn(coro, coro->state);
+                status = run_execution(coro->proc, coro, NULL, NULL);
                 if (status == FR_CORO_YIELDED) status = FR_CORO_RUNNING;
                 if (status != FR_CORO_RUNNING) break;
             }
@@ -1361,7 +1416,14 @@ static void *worker_main(void *arg) {
                 replace_coro_locked(sched, coro, fresh);
                 fresh = NULL;
             }
+            if (coro->fn == worker_init && proc->dynamic) {
+                proc->initializing = 0;
+                fr_mutex_lock(proc->lock);
+                if (proc->mailbox_count) schedule_handler_locked(sched, proc);
+                fr_mutex_unlock(proc->lock);
+            }
             schedule_restart_locked(sched, proc);
+            reap_locked(sched, proc);
             notify_completion_locked(sched);
             fr_coro_t *retired = take_retired_locked(sched);
             fr_mutex_unlock(sched->lock);
@@ -1470,15 +1532,13 @@ void fr_scheduler_destroy(fr_scheduler_t *sched) {
         if (job->state == POOL_JOB_QUEUED) job->state = POOL_JOB_DISCARDED;
         fr_handle_retire_deferred(job->handle);
     }
-    /* Workers are joined, so nothing runs a queued coroutine. Drop every
-     * attachment reference first; each destroy then waits only for senders. */
-    for (fr_process_t *p = sched->processes; p; p = p->next)
-        fr_handle_release(p->handle);
-    fr_process_t *p = sched->processes;
-    while (p) {
-        fr_process_t *next = p->next;
-        fr_process_destroy(p);
-        p = next;
+    while (sched->processes) {
+        fr_process_t *p = sched->processes;
+        sched->processes = p->next;
+        int64_t handle = p->handle;
+        fr_handle_release(handle);
+        if (fr_handle_retire_wait(handle) == FR_HANDLE_SELF_PIN)
+            fr_handle_retire_deferred(handle);
     }
     free_coros(sched->retired);
     fr_event_loop_destroy(sched->event_loop);
@@ -1509,6 +1569,7 @@ void fr_scheduler_start(fr_scheduler_t *sched) {
     fr_mutex_lock(sched->lock);
     while (sched->stopping) fr_cond_wait(sched->idle_cond, sched->lock);
     sched->running = 1;
+    sched->stopped = 0;
     scan_enqueue_runnable(sched);
     scheduler_start_workers(sched);
     if (sched->workers_started) fr_scheduler_set_global(sched);
@@ -1520,7 +1581,7 @@ void fr_scheduler_stop(fr_scheduler_t *sched) {
     if (!sched) return;
     fr_mutex_lock(sched->lock);
     while (sched->stopping) fr_cond_wait(sched->idle_cond, sched->lock);
-    sched->stopping = 1;
+    sched->stopping = sched->stopped = 1;
     sched->running = 0;
     fr_cond_broadcast(sched->idle_cond);
     fr_cond_broadcast(sched->state_cond);
@@ -1865,20 +1926,16 @@ void fr_sched_pool_spawn_indexed(fr_sched_native_fn2_t fn, int64_t count) {
     fr_cond_destroy(done);
 }
 
-void fr_scheduler_add_process(fr_scheduler_t *sched, fr_process_t *proc) {
-    if (!sched || !proc) return;
-    fr_mutex_lock(sched->lock);
+static void attach_locked(fr_scheduler_t *sched, fr_process_t *proc) {
     fr_mutex_lock(proc->lock);
     if (proc->sched) {
         fr_mutex_unlock(proc->lock);
-        fr_mutex_unlock(sched->lock);
         return;
     }
     /* Coroutines are queued only on attached processes, so this one
      * reference keeps the process alive while any of them is queued. */
     if (!fr_handle_acquire(proc->handle, FR_HANDLE_PROCESS)) {
         fr_mutex_unlock(proc->lock);
-        fr_mutex_unlock(sched->lock);
         return;
     }
     proc->sched = sched;
@@ -1892,6 +1949,12 @@ void fr_scheduler_add_process(fr_scheduler_t *sched, fr_process_t *proc) {
         refresh_coro_counts_locked(sched, c);
         enqueue_coro_locked(sched, c);
     }
+}
+
+void fr_scheduler_add_process(fr_scheduler_t *sched, fr_process_t *proc) {
+    if (!sched || !proc) return;
+    fr_mutex_lock(sched->lock);
+    attach_locked(sched, proc);
     fr_mutex_unlock(sched->lock);
 }
 
@@ -1997,6 +2060,7 @@ static void process_free(void *ptr) {
     fr_mutex_destroy(proc->lock);
     fr_cond_destroy(proc->msg_cond);
     fr_arena_destroy(proc->init_arena);
+    free(proc->args);
     free(proc->children);
     free(proc->name);
     free(proc);
@@ -2164,6 +2228,7 @@ int fr_recv(fr_process_t *self, fr_msg_t *out) {
     if (!self || !out) return 0;
     fr_mutex_lock(self->lock);
     while (!mailbox_pop(self, out)) {
+        if (self->failed) { fr_mutex_unlock(self->lock); return 0; }
         fr_cond_wait(self->msg_cond, self->lock);
     }
     fr_mutex_unlock(self->lock);
@@ -2209,7 +2274,7 @@ fr_process_t *fr_supervisor_create(const char *name, fr_restart_policy_t policy)
     return p;
 }
 
-void fr_supervisor_add_child(fr_process_t *supervisor, fr_process_t *child) {
+static void add_child_locked(fr_process_t *supervisor, fr_process_t *child) {
     if (!supervisor || !child || child->supervisor || supervisor->child_count >= SIZE_MAX / sizeof(fr_process_t *)) return;
     size_t count = supervisor->child_count + 1;
     fr_process_t **children = (fr_process_t **)realloc(
@@ -2220,6 +2285,70 @@ void fr_supervisor_add_child(fr_process_t *supervisor, fr_process_t *child) {
     supervisor->child_count = count;
     child->supervisor = supervisor;
     child->supervised = 1;
+}
+
+void fr_supervisor_add_child(fr_process_t *supervisor, fr_process_t *child) {
+    fr_scheduler_t *sched = fr_process_scheduler(supervisor);
+    if (!sched) sched = fr_process_scheduler(child);
+    if (sched) fr_mutex_lock(sched->lock);
+    add_child_locked(supervisor, child);
+    if (sched) fr_mutex_unlock(sched->lock);
+}
+
+const void *fr_process_args(fr_process_t *proc) { return proc->args; }
+
+int64_t fr_process_spawn(const char *name, fr_init_fn init, fr_message_handler_fn handler,
+                         void *args, size_t args_size) {
+    fr_process_t *parent = execution ? execution->proc : NULL;
+    fr_scheduler_t *sched = fr_process_scheduler(parent);
+    if (!sched || !name || !init || !!args != !!args_size) { free(args); return 0; }
+    fr_process_t *p = fr_process_create(name);
+    if (!p) { free(args); return 0; }
+    p->args = args;
+    p->args_size = args_size;
+    p->dynamic = p->initializing = 1;
+    p->on_message = handler;
+    if (fr_process_schedule_init(p, init)) { fr_process_destroy(p); return 0; }
+    fr_mutex_lock(sched->lock);
+    fr_process_t *sup = parent->supervisor;
+    if (sched->stopped || parent->failed || (sup && sup->failed)) goto fail;
+    if (sup) {
+        add_child_locked(sup, p);
+        if (!p->supervisor) goto fail;
+        fr_process_set_restart(p, init);
+    }
+    attach_locked(sched, p);
+    if (!p->coros->on_queue) {
+        sched->processes = p->next;
+        fr_handle_release(p->handle);
+        if (sup) sup->child_count--;
+        goto fail;
+    }
+    int64_t handle = p->handle;
+    fr_mutex_unlock(sched->lock);
+    return handle;
+fail:
+    fr_mutex_unlock(sched->lock);
+    fr_process_destroy(p);
+    return 0;
+}
+
+void fr_process_stop_handle(int64_t handle) {
+    fr_process_t *p = fr_process_pin(handle);
+    if (!p) return;
+    fr_scheduler_t *sched = fr_process_scheduler(p);
+    if (sched && !p->is_supervisor) {
+        fr_mutex_lock(sched->lock);
+        p->ended = p->failed = 1;
+        fr_handle_retire_deferred(handle);
+        fr_mutex_lock(p->lock);
+        fr_cond_broadcast(p->msg_cond);
+        fr_mutex_unlock(p->lock);
+        fr_mutex_unlock(sched->lock);
+        stop_parked(p);
+    }
+    fr_process_unpin(handle);
+    fr_stop_point();
 }
 
 int fr_event_poll(fr_scheduler_t *sched, int timeout_ms) {
