@@ -69,10 +69,16 @@ lets its supervisor recover it: once nothing of the stopped processes runs, thei
 coroutines and arenas are freed and the initializer runs again on a worker. The
 process handle and queued messages survive. Running code stops at `fr_stop_point`,
 a trap or a suspension, so a blocking C call delays the restart until it returns.
-Coroutines are freed only while no thread is inside the event loop, which returns
-raw coroutine pointers; poll through `fr_event_poll` for that reason. More than 5
-restarts in 10 seconds stop the supervisor's children for good and set
-`fr_scheduler_failed`. A child without `fr_process_set_restart` stays stopped.
+More than 5 restarts in 10 seconds stop the supervisor's children for good and set
+`fr_scheduler_failed`. A child without `fr_process_set_restart` stays stopped. A
+send to a process that stopped for good returns `FR_SEND_DEAD`.
+
+`fr_coro_start` gives the coroutine to the runtime, which frees it with its state
+and arena when it finishes. `fr_coro_spawn` keeps all three until the process is
+destroyed or restarted, so a C caller can still read the state. In both cases
+memory is freed only while no thread is inside the event loop, which returns raw
+coroutine pointers; poll through `fr_event_poll` for that reason. A thread that
+stays in a long poll delays the release until it returns.
 
 The scheduler inspects its private queue heads/counts while holding the owner
 mutex and skips empty pop/steal operations. All publication and claim paths share

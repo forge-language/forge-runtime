@@ -173,6 +173,54 @@ static void test_limit(void) {
     }
 }
 
+/* A message to a stopping child waits for its restart. After the last restart the child is dead. */
+static int64_t to_self;
+static atomic_int runs, accepted, dead;
+static void send_while_stopping(int64_t run) {
+    int status = fr_send_status_handle(to_self, 1, run, malloc(8), 8);
+    CHECK(status == (run <= 5 ? FR_SEND_DELIVERED : FR_SEND_DEAD));
+    atomic_fetch_add(run <= 5 ? &accepted : &dead, 1);
+}
+static fr_coro_status_t doomed(fr_coro_t *c, void *state) {
+    (void)state;
+    int run = atomic_fetch_add(&runs, 1) + 1;
+    fr_msg_t msg;
+    CHECK(fr_try_recv(fr_coro_process(c), &msg) == (run > 1));
+    if (run > 1) {
+        CHECK(msg.value == run - 1);
+        fr_msg_free_payload(&msg);
+    }
+    fr_cleanup_t entry;
+    fr_cleanup_push(&entry, send_while_stopping, run); /* Runs once the trap has been claimed. */
+    fr_trap("expected");
+}
+static fr_coro_status_t late_sender(fr_coro_t *c, void *state) {
+    (void)state;
+    if (!fr_scheduler_failed(sched)) return fr_yield(c);
+    for (int i = 0; i < 300; ++i)
+        for (int j = 0; j < 2; ++j)
+            CHECK(fr_send_status_handle(fr_process_handle(child[j]), 1, i, malloc(8), 8) == FR_SEND_DEAD);
+    atomic_fetch_add(&dead, 1);
+    return FR_CORO_DONE;
+}
+static void init_doomed(fr_process_t *p) { CHECK(fr_coro_spawn(p, doomed, NULL, 0)); }
+static void init_idle(fr_process_t *p) { (void)p; }
+static void test_send_after_failure(void) {
+    const fr_init_fn init[] = {init_doomed, init_idle};
+    for (int policy = FR_RESTART_CORO; policy <= FR_RESTART_ALL; ++policy) {
+        runs = accepted = dead = 0;
+        begin((fr_restart_policy_t)policy, 2, init, NULL);
+        to_self = fr_process_handle(child[0]);
+        fr_process_t *other = fr_process_create("other");
+        CHECK(other && fr_coro_spawn(other, late_sender, NULL, 0));
+        fr_scheduler_add_process(sched, other);
+        finish(2, init);
+        CHECK(runs == 6 && accepted == 5 && dead == 2);
+        CHECK(fr_send_status(other, 1, 0, NULL, 0) == FR_SEND_DELIVERED);
+        fr_scheduler_destroy(sched);
+    }
+}
+
 /* Restarts five apart by at least the window never exhaust the allowance. */
 static int64_t clock_step;
 static fr_coro_status_t aging(fr_coro_t *c, void *state) {
@@ -440,6 +488,7 @@ int main(void) {
     for (workers = 1; workers <= 4; workers *= 2) {
         test_policies();
         test_limit();
+        test_send_after_failure();
         test_window();
         test_descriptor();
         test_waits();

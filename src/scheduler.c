@@ -88,6 +88,7 @@ struct fr_coro {
     bool on_queue;
     bool executing;
     bool restart; /* Trapped under the coroutine policy; replaced when its worker commits. */
+    bool transient; /* Released when it finishes; cleared once that has happened. */
     bool counted_active;
     bool counted_io;
     bool await_ready;
@@ -111,7 +112,11 @@ struct fr_coro {
     fr_coro_ext_drop_fn ext_drop;
     void *ext_drop_arg;
     fr_process_t *proc;
-    struct fr_coro *next;
+    struct fr_coro *next, *prev;
+    /* The coroutine of the same process that started this one. It stays allocated until this
+     * one finishes: initial state can refer to the arena of the parent. */
+    struct fr_coro *parent;
+    size_t children;
     fr_arena_t *arena;
 };
 
@@ -136,7 +141,8 @@ struct fr_process {
     int restartable;
     void *args;
     size_t args_size;
-    int dynamic, ended, detached;
+    int dynamic, detached;
+    int ended; /* Never runs again. Written under the scheduler and the process lock. */
     size_t live, walkers;
     /* The fields down to restart_next are protected by the scheduler lock. */
     size_t active; /* Queued or executing coroutines, plus running handlers and initializers. */
@@ -176,7 +182,7 @@ struct fr_scheduler {
     size_t restarts; /* Pending, queued and running restarts. */
     int supervisor_failed;
     size_t polls; /* Threads inside the event loop, which hands back raw coroutine pointers. */
-    fr_coro_t *retired; /* Unlinked coroutines that an active poll can still name. */
+    fr_coro_t *retired; /* Unlinked coroutines, finished or restarted, that an active poll can still name. */
     size_t waiting_io;
     fr_coro_t *timers;
     int64_t (*clock_ms)(void);
@@ -389,6 +395,7 @@ static void enqueue_coro_locked(fr_scheduler_t *sched, fr_coro_t *coro) {
     int wid = coro->proc->worker_id % sched->worker_count;
     if (!fr_run_queue_try_push_owned(&sched->worker_queues[wid], coro)) {
         coro->status = FR_CORO_ERROR;
+        coro->transient = false; /* Its waits are still attached: keep it until the process ends. */
         refresh_coro_counts_locked(sched, coro);
         /* A failed wake can retire the last active coroutine while the run
          * controller sleeps. Publish that completion even without a worker. */
@@ -873,12 +880,11 @@ int fr_coro_ext_complete(int64_t proc_handle, fr_coro_t *coro, uint64_t ticket, 
     }
     int delivered = 0;
     fr_mutex_lock(sched->lock);
-    if (proc->restartable) {
-        /* A restart frees coroutines while the process handle stays valid. */
-        fr_coro_t *live = proc->coros;
-        while (live && live != coro) live = live->next;
-        coro = live;
-    }
+    /* A finished or restarted coroutine is freed while the process handle stays valid.
+     * ponytail: linear in the live coroutines, index them by ticket if accepts get slow. */
+    fr_coro_t *live = proc->coros;
+    while (live && live != coro) live = live->next;
+    coro = live;
     if (coro && sched->running && !proc->failed && coro->proc == proc &&
         coro->ext_ticket == ticket && !coro->ext_ready) {
         coro->ext_value = value;
@@ -932,6 +938,28 @@ static int group_active_locked(fr_process_t *leader) {
     return 0;
 }
 
+/* Its waits are already detached, so only an active poll can still name a finished
+ * coroutine; take_retired_locked frees it. */
+static void retire_coro_locked(fr_scheduler_t *sched, fr_coro_t *c) {
+    if (!c || !c->transient || c->counted_active || c->children) return;
+    c->transient = false;
+    fr_process_t *proc = c->proc;
+    *(c->prev ? &c->prev->next : &proc->coros) = c->next;
+    *(c->next ? &c->next->prev : &proc->coro_tail) = c->prev;
+    c->next = sched->retired;
+    sched->retired = c;
+}
+
+/* Call when c has finished. The parent waits for c alone, not for c's own children,
+ * so a coroutine that keeps starting its successor does not retain every ancestor. */
+static void release_coro_locked(fr_scheduler_t *sched, fr_coro_t *c) {
+    fr_coro_t *parent = c->parent;
+    c->parent = NULL;
+    if (parent) parent->children--;
+    retire_coro_locked(sched, c);
+    retire_coro_locked(sched, parent);
+}
+
 /* Call after a process loses an active execution. */
 static void schedule_restart_locked(fr_scheduler_t *sched, fr_process_t *proc) {
     if (!proc->restartable) return;
@@ -955,6 +983,14 @@ static int admit_restart_locked(fr_process_t *supervisor, int64_t now) {
     return 1;
 }
 
+/* From here on a send reports the process as dead. */
+static void end_process_locked(fr_process_t *proc) {
+    fr_mutex_lock(proc->lock);
+    proc->ended = proc->failed = 1;
+    fr_cond_broadcast(proc->msg_cond);
+    fr_mutex_unlock(proc->lock);
+}
+
 /* Decides what one trap does. Returns the leader whose parked coroutines the
  * caller must stop, or NULL when the process keeps running or already stops:
  * a second trap in a stopping process belongs to the same failure. */
@@ -973,13 +1009,13 @@ static fr_process_t *claim_failure(const execution_t *frame, const char *message
         return NULL;
     }
     if (!proc->restartable) {
-        proc->failed = 1;
+        end_process_locked(proc);
     } else if (!admit_restart_locked(supervisor, now_ms(sched))) {
         exhausted = 1;
         leader = supervisor;
         supervisor->failed = 1;
         sched->supervisor_failed = 1;
-        for (size_t i = 0; i < supervisor->child_count; i++) supervisor->children[i]->failed = 1;
+        for (size_t i = 0; i < supervisor->child_count; i++) end_process_locked(supervisor->children[i]);
     } else if (supervisor->restart_policy == FR_RESTART_CORO && frame->coro) {
         frame->coro->restart = true;
         leader = NULL;
@@ -1007,8 +1043,8 @@ static void reap_locked(fr_scheduler_t *sched, fr_process_t *p) {
     fr_process_t *sup = p->supervisor;
     if (sup && (sup->walkers || sup->restarting || sup->restart_pending)) return;
     if (p->on_message && !p->ended && !p->failed) return;
-    p->detached = p->ended = 1;
-    p->failed = 1;
+    p->detached = 1;
+    end_process_locked(p);
     fr_handle_retire_deferred(p->handle);
     if (sup) {
         size_t i = 0;
@@ -1048,16 +1084,21 @@ static void stop_parked(fr_process_t *leader) {
         if (!proc->failed) continue;
         fr_offload_job_t *done_jobs = NULL;
         proc->active++; /* Keeps the list alive across the unlocked callbacks. */
-        for (fr_coro_t *c = proc->coros; c; c = c->next) {
+        for (fr_coro_t *c = proc->coros, *next; c; c = next) {
+            next = c->next; /* Releasing c can also retire its parent, which is earlier in the list. */
             if (c->executing || c->on_queue) continue;
             ext_drop_record_t ext = {0};
             coro_detach_waits_locked(sched, c, &done_jobs, &ext);
             c->status = FR_CORO_ERROR;
             refresh_coro_counts_locked(sched, c);
+            release_coro_locked(sched, c);
             if (ext.fn) {
                 fr_mutex_unlock(sched->lock);
                 ext.fn(ext.arg, 0, ext.delivered, ext.value);
                 fr_mutex_lock(sched->lock);
+                /* Siblings can be released during the callback. A stopping process begins
+                 * no new external wait, so starting over ends. */
+                next = proc->coros;
             }
         }
         proc->active--;
@@ -1132,13 +1173,17 @@ static void replace_coro_locked(fr_scheduler_t *sched, fr_coro_t *coro, fr_coro_
     fresh->id = coro->id;
     fresh->proc = proc;
     fresh->await_fd = -1;
+    fresh->transient = coro->transient;
+    fresh->parent = coro->parent;
+    /* A restart frees the arena at once, as it always has for the whole process. */
+    for (fr_coro_t *c = coro->children ? proc->coros : NULL; c; c = c->next)
+        if (c->parent == coro) c->parent = NULL;
     fresh->next = coro->next;
+    fresh->prev = coro->prev;
     coro->state = &coro->empty_state;
     coro->initial = NULL;
-    fr_coro_t **link = &proc->coros;
-    while (*link != coro) link = &(*link)->next;
-    *link = fresh;
-    if (proc->coro_tail == coro) proc->coro_tail = fresh;
+    *(coro->prev ? &coro->prev->next : &proc->coros) = fresh;
+    *(coro->next ? &coro->next->prev : &proc->coro_tail) = fresh;
     coro->next = sched->retired;
     sched->retired = coro;
     refresh_coro_counts_locked(sched, fresh);
@@ -1415,7 +1460,7 @@ static void *worker_main(void *arg) {
             if (fresh && !proc->failed) {
                 replace_coro_locked(sched, coro, fresh);
                 fresh = NULL;
-            }
+            } else if (status == FR_CORO_DONE || status == FR_CORO_ERROR) release_coro_locked(sched, coro);
             if (coro->fn == worker_init && proc->dynamic) {
                 proc->initializing = 0;
                 fr_mutex_lock(proc->lock);
@@ -2090,7 +2135,8 @@ void fr_process_set_message_handler(fr_process_t *proc, fr_message_handler_fn ha
     fr_mutex_unlock(proc->lock);
 }
 
-fr_coro_t *fr_coro_spawn(fr_process_t *proc, fr_coro_fn fn, void *init_state, size_t state_size) {
+static fr_coro_t *spawn_coro(fr_process_t *proc, fr_coro_fn fn, void *init_state, size_t state_size,
+                             bool transient) {
     if (!proc || !fn || (state_size && !init_state)) return NULL;
     fr_coro_t *c = (fr_coro_t *)calloc(1, sizeof(fr_coro_t));
     if (!c) return NULL;
@@ -2112,6 +2158,7 @@ fr_coro_t *fr_coro_spawn(fr_process_t *proc, fr_coro_fn fn, void *init_state, si
     c->status = FR_CORO_RUNNING;
     c->step = 0;
     c->proc = proc;
+    c->transient = transient;
     c->await_fd = -1;
     /* Before attachment the process guards its coroutine list. Attachment
      * transfers that list to one scheduler for the rest of its lifetime. */
@@ -2123,15 +2170,30 @@ fr_coro_t *fr_coro_spawn(fr_process_t *proc, fr_coro_fn fn, void *init_state, si
         guard = sched->lock;
         fr_mutex_lock(guard);
     }
-    c->id = proc->next_coro_id++;
-    if (!proc->coros) proc->coros = proc->coro_tail = c;
-    else { proc->coro_tail->next = c; proc->coro_tail = c; }
+    c->id = proc->next_coro_id;
+    proc->next_coro_id = c->id == INT_MAX ? 1 : c->id + 1;
+    c->prev = proc->coro_tail;
+    *(c->prev ? &c->prev->next : &proc->coros) = c;
+    proc->coro_tail = c;
     if (sched) {
+        fr_coro_t *parent = tls_current_coro;
+        if (parent && parent->proc == proc) {
+            c->parent = parent;
+            parent->children++;
+        }
         refresh_coro_counts_locked(sched, c);
         enqueue_coro_locked(sched, c);
     }
     fr_mutex_unlock(guard);
     return c;
+}
+
+fr_coro_t *fr_coro_spawn(fr_process_t *proc, fr_coro_fn fn, void *init_state, size_t state_size) {
+    return spawn_coro(proc, fn, init_state, state_size, false);
+}
+
+int fr_coro_start(fr_process_t *proc, fr_coro_fn fn, void *init_state, size_t state_size) {
+    return spawn_coro(proc, fn, init_state, state_size, true) ? 0 : -1;
 }
 
 fr_coro_status_t fr_yield(fr_coro_t *coro) {
@@ -2173,11 +2235,11 @@ int fr_send_status(fr_process_t *dst, int tag, int64_t value, void *payload, siz
     if (!dst) { free(payload); return FR_SEND_DEAD; }
     fr_mailbox_entry_t msg = { tag, value, payload, payload_size };
     fr_mutex_lock(dst->lock);
-    int accepted = mailbox_push(dst, msg);
+    int status = dst->ended ? FR_SEND_DEAD : mailbox_push(dst, msg) ? FR_SEND_DELIVERED : FR_SEND_FULL;
     fr_scheduler_t *sched = dst->sched;
-    if (accepted) fr_cond_broadcast(dst->msg_cond);
+    if (status == FR_SEND_DELIVERED) fr_cond_broadcast(dst->msg_cond);
     fr_mutex_unlock(dst->lock);
-    if (!accepted) { free(payload); return FR_SEND_FULL; }
+    if (status != FR_SEND_DELIVERED) { free(payload); return status; }
     if (sched) {
         fr_mutex_lock(sched->lock);
         schedule_handler_locked(sched, dst);
@@ -2339,11 +2401,8 @@ void fr_process_stop_handle(int64_t handle) {
     fr_scheduler_t *sched = fr_process_scheduler(p);
     if (sched && !p->is_supervisor) {
         fr_mutex_lock(sched->lock);
-        p->ended = p->failed = 1;
+        end_process_locked(p);
         fr_handle_retire_deferred(handle);
-        fr_mutex_lock(p->lock);
-        fr_cond_broadcast(p->msg_cond);
-        fr_mutex_unlock(p->lock);
         fr_mutex_unlock(sched->lock);
         stop_parked(p);
     }

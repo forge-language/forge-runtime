@@ -92,7 +92,7 @@ void fr_scheduler_run(fr_scheduler_t *sched);
 /* Nonzero once a supervisor has used up its restarts. */
 int fr_scheduler_failed(fr_scheduler_t *sched);
 /* Poll through fr_event_poll: polling this loop directly can return a
- * coroutine that a restart has freed. */
+ * coroutine that has finished or restarted and is already freed. */
 fr_event_loop_t *fr_scheduler_event_loop(fr_scheduler_t *sched);
 int fr_scheduler_worker_count(fr_scheduler_t *sched);
 fr_scheduler_t *fr_scheduler_global(void);
@@ -157,6 +157,13 @@ void fr_process_stop_handle(int64_t handle);
  * bytes are also copied here and restored in place, so pointers inside the
  * state may refer to the state itself, but must not own other allocations. */
 fr_coro_t *fr_coro_spawn(fr_process_t *proc, fr_coro_fn fn, void *init_state, size_t state_size);
+/* Like fr_coro_spawn, but the runtime frees the coroutine, its state and its
+ * arena once it finishes, so a long-lived process does not collect them. A
+ * coroutine that starts another one in its process is kept until that one
+ * finishes too, so init_state may refer to the arena of the caller. Returns 0,
+ * or -1 with init_state left to the caller. There is no pointer to return: the
+ * coroutine can be gone before this call ends. */
+int fr_coro_start(fr_process_t *proc, fr_coro_fn fn, void *init_state, size_t state_size);
 fr_coro_status_t fr_yield(fr_coro_t *coro);
 /* Generated coroutine code may continue through a logical yield in the same
  * worker invocation while its reduction budget remains. Returns nonzero when
@@ -169,21 +176,24 @@ int fr_coro_step(fr_coro_t *coro);
 void fr_coro_set_step(fr_coro_t *coro, int step);
 fr_coro_t *fr_coro_current(void);
 
-/* Per-coroutine scratch arena, lazily created on first use and freed when
- * the owning process is destroyed. Unlike fr_arena_tls(), this stays bound
- * to the coroutine across work-stealing moves between worker threads, so a
+/* Per-coroutine scratch arena, lazily created on first use and freed with the
+ * coroutine: see fr_coro_spawn and fr_coro_start. Unlike fr_arena_tls(), this
+ * stays bound to the coroutine across work-stealing moves between worker threads, so a
  * pointer allocated before a yield remains valid (and un-aliased by an
  * unrelated coroutine's fr_str_arena_reset()) after the coroutine resumes
  * on a different OS thread. */
 fr_arena_t *fr_coro_get_arena(fr_coro_t *coro);
 
 /* Codes match Forge SendStatus discriminants. All sends consume payload.
- * Keep raw destinations alive; handle sends report DEAD for stale or zero tokens. */
+ * Keep raw destinations alive; handle sends report DEAD for stale or zero tokens.
+ * Both report DEAD for a process that never runs again: it was stopped, its
+ * supervisor used up its restarts, or it trapped without fr_process_set_restart.
+ * A process that is being restarted accepts messages. */
 enum { FR_SEND_DELIVERED = 0, FR_SEND_FULL = 1, FR_SEND_DEAD = 2 };
 int fr_send_status(fr_process_t *dst, int tag, int64_t value, void *payload, size_t payload_size);
 int fr_send_status_handle(int64_t dst, int tag, int64_t value, void *payload, size_t payload_size);
 
-/* Returns 1 if enqueued, 0 if the mailbox is full or the destination is NULL.
+/* Returns 1 if enqueued, 0 if the mailbox is full or the destination is dead.
  * A heap payload is consumed in either case: the receiver owns an accepted
  * payload; a rejected payload is freed here. The caller must not reuse the
  * payload after sending, including when delivery fails. */
