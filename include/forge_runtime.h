@@ -47,11 +47,17 @@ void fr_cleanup_remove(fr_cleanup_t *entry);
 _Noreturn
 #endif
 void fr_trap(const char *message);
+/* Ends the running execution, through the same cleanup as a trap, once its
+ * process has been told to stop. Generated loops and functions call it in
+ * programs with a supervisor. Does nothing outside a supervised process. */
+void fr_stop_point(void);
 
 typedef void (*fr_init_fn)(fr_process_t *);
 /* Initial declarations run synchronously; dynamic initializers use a worker. */
 void fr_process_init(fr_process_t *proc, fr_init_fn init);
 int fr_process_schedule_init(fr_process_t *proc, fr_init_fn init);
+/* Nonzero after a trap and while a supervisor stops the process. A completed
+ * restart clears it. */
 int fr_process_failed(fr_process_t *proc);
 
 struct fr_msg {
@@ -83,6 +89,10 @@ void fr_scheduler_add_process(fr_scheduler_t *sched, fr_process_t *proc);
 void fr_scheduler_start(fr_scheduler_t *sched);
 void fr_scheduler_stop(fr_scheduler_t *sched);
 void fr_scheduler_run(fr_scheduler_t *sched);
+/* Nonzero once a supervisor has used up its restarts. */
+int fr_scheduler_failed(fr_scheduler_t *sched);
+/* Poll through fr_event_poll: polling this loop directly can return a
+ * coroutine that a restart has freed. */
 fr_event_loop_t *fr_scheduler_event_loop(fr_scheduler_t *sched);
 int fr_scheduler_worker_count(fr_scheduler_t *sched);
 fr_scheduler_t *fr_scheduler_global(void);
@@ -136,7 +146,10 @@ void fr_process_set_message_handler(fr_process_t *proc, fr_message_handler_fn ha
  * is retained until process destruction, and zero-sized input is freed
  * immediately (NULL is allowed). A NULL return leaves ownership with the caller.
  * A non-NULL coroutine may already have a terminal queue-publication error;
- * ownership transfer does not guarantee execution. */
+ * ownership transfer does not guarantee execution.
+ * A restart frees the coroutine and its state. Under FR_RESTART_CORO the state
+ * bytes are also copied here and restored in place, so pointers inside the
+ * state may refer to the state itself, but must not own other allocations. */
 fr_coro_t *fr_coro_spawn(fr_process_t *proc, fr_coro_fn fn, void *init_state, size_t state_size);
 fr_coro_status_t fr_yield(fr_coro_t *coro);
 /* Generated coroutine code may continue through a logical yield in the same
@@ -209,9 +222,21 @@ int64_t fr_await_fd(fr_coro_t *coro, int64_t fd, uint32_t events);
 
 fr_process_t *fr_supervisor_create(const char *name, fr_restart_policy_t policy);
 /* Best-effort borrowed child registration. Growth failure leaves the previous
- * list unchanged; child ownership is not transferred. Configuration requires
- * caller-exclusive access. Not automatic recovery. */
+ * list unchanged; child ownership is not transferred. A child keeps its first
+ * supervisor. Configuration requires caller-exclusive access. Registration alone
+ * contains a trap to the child, which then stays stopped. */
 void fr_supervisor_add_child(fr_process_t *supervisor, fr_process_t *child);
+/* Lets the child's supervisor recover it. Call after fr_supervisor_add_child
+ * and before the first fr_process_init or fr_coro_spawn. A restart waits until
+ * nothing of the stopped processes runs, frees their coroutines and arenas, then
+ * calls init (which may be NULL) on a worker. The process, its handle and its
+ * queued messages survive; the message being handled does not.
+ * FR_RESTART_CORO restarts a trapped coroutine alone, and acts as
+ * FR_RESTART_PROCESS for a trap in init or a message handler. FR_RESTART_ALL
+ * restarts all registered children in registration order. A supervisor performs
+ * up to 5 restarts in 10 seconds; the next trap stops its children for good and
+ * sets fr_scheduler_failed. Every trap and every restart prints a line on stderr. */
+void fr_process_set_restart(fr_process_t *proc, fr_init_fn init);
 
 int fr_event_poll(fr_scheduler_t *sched, int timeout_ms);
 int64_t fr_event_add_read(fr_scheduler_t *sched, int64_t fd);

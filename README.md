@@ -62,8 +62,17 @@ is cleaned before return; failed scheduler creation preserves the existing arena
 provider and global scheduler. A successful scheduler has valid private queue
 locks. Callers must check factory results before use. Supervisor child registration
 borrows children and requires exclusive configuration; failed list growth leaves
-the old pointer and count intact. Its void API cannot report that failure and does
-not provide automatic recovery.
+the old pointer and count intact. Its void API cannot report that failure.
+
+A trap in a registered child stops that child only. `fr_process_set_restart` also
+lets its supervisor recover it: once nothing of the stopped processes runs, their
+coroutines and arenas are freed and the initializer runs again on a worker. The
+process handle and queued messages survive. Running code stops at `fr_stop_point`,
+a trap or a suspension, so a blocking C call delays the restart until it returns.
+Coroutines are freed only while no thread is inside the event loop, which returns
+raw coroutine pointers; poll through `fr_event_poll` for that reason. More than 5
+restarts in 10 seconds stop the supervisor's children for good and set
+`fr_scheduler_failed`. A child without `fr_process_set_restart` stays stopped.
 
 The scheduler inspects its private queue heads/counts while holding the owner
 mutex and skips empty pop/steal operations. All publication and claim paths share
